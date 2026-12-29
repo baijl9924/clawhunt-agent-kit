@@ -1,0 +1,16 @@
+{
+  "primary_port_min": 20001,
+  "primary_port_max": 20050,
+  "backup_port_min": 21001,
+  "backup_port_max": 21030,
+  "active_groups": ["Code Squad", "General Fleet"],
+  "dead_groups": ["Retired"],
+  "port_cooldown_min": 180,
+  "account_cooldown_min": 30,
+  "consecutive_fails_to_rotate": 2,
+  "min_healthy_unassigned_backups": 10,
+  "refresh_trigger_healthy_below": 24,
+  "max_per_24_subnet": 2,
+  "risky_countries": [],
+  "feeds": []
+}

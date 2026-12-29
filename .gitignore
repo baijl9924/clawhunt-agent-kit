@@ -1,0 +1,37 @@
+# Local environment and secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+secrets/
+.secrets/
+*.pem
+*.key
+
+# Runtime configuration copies created by setup.sh (keep *.example.* tracked)
+config/guardrails.json
+config/fleet.json
+config/board.json
+config/proxy-hub/config.yaml
+config/proxy-hub/feeds.json
+config/proxy-hub/backup_slots.json
+config/proxy-hub/*_manifest.json
+config/proxy-hub/*.log
+config/proxy-hub/*.bak*
+
+# Runtime state, shared data, and per-agent workspaces
+state/
+shared-data/
+workspaces/
+bin/
+
+# Python / Node / OS artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+.DS_Store
+*.log
+*.tmp

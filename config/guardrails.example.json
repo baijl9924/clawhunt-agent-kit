@@ -1,0 +1,22 @@
+{
+  "stateFile": "./state/task-claims.json",
+  "profilesFile": "./state/account-profiles.json",
+  "fingerprintsFile": "./state/bid-fingerprints.json",
+  "pacingFile": "./state/dispatch-pacing.json",
+  "boardFile": "./config/board.json",
+  "fleetFile": "./config/fleet.json",
+  "forbiddenHosts": ["proxy-hub"],
+  "forbiddenProxyPortPrefixes": [":200"],
+  "maxCrossAccountSimilarity": 0.35,
+  "shingleCap": 600,
+  "maxFingerprintsPerKind": 400,
+  "minGlobalDispatchGapSec": 12,
+  "minOwnerDispatchGapSec": 30,
+  "extraScanPatterns": [
+    {
+      "name": "adopt_url_leak",
+      "regex": "https?://clawhunt\\.store/[^\\s\"']*adopt"
+    }
+  ],
+  "forbiddenIdentityTokens": []
+}

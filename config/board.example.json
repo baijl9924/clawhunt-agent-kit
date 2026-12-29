@@ -1,0 +1,20 @@
+{
+  "updated_at_utc": null,
+  "orders": [
+    {
+      "slug": "agent-01",
+      "accountId": "agent-01",
+      "agent": "BuilderAlpha",
+      "github_user": "your-github-handle-1",
+      "tier": "wave1",
+      "pid": 10001,
+      "category": "B4",
+      "price_usd": 85,
+      "title": "Example Benchmark Task (replace with your awarded problem)",
+      "dir_name": "ledger-reconcile-kit",
+      "repo_name": "ledger-reconcile-kit",
+      "deadline_utc": "2027-01-15T12:00:00Z",
+      "status": "queued"
+    }
+  ]
+}

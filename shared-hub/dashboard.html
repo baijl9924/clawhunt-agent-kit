@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ClawHunt Agent Kit · Fleet Control Plane</title>
+  <style>
+    :root {
+      --bg: #090e1a;
+      --panel: #11182b;
+      --panel-2: #17223b;
+      --line: #253459;
+      --ink: #e8eefc;
+      --muted: #93a4cc;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --blue: #60a5fa;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      background: radial-gradient(circle at top right, #16244b 0%, var(--bg) 52%);
+      color: var(--ink);
+      min-height: 100vh;
+    }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(12px);
+      background: rgba(9, 14, 26, 0.88);
+      border-bottom: 1px solid var(--line);
+      padding: 14px 24px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 36px; height: 36px; border-radius: 10px;
+      background: linear-gradient(135deg, #10b981, #3b82f6);
+      display: grid; place-items: center; font-weight: 800; color: #06101f; font-size: 15px;
+    }
+    .brand h1 { margin: 0; font-size: 16px; }
+    .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+    .status-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--line); background: var(--panel);
+    }
+    .pill.ok { border-color: rgba(52,211,153,.4); color: var(--green); background: rgba(16,185,129,.1); }
+    .pill.warn { border-color: rgba(251,191,36,.4); color: var(--amber); background: rgba(245,158,11,.1); }
+    .pill.err { border-color: rgba(248,113,113,.4); color: var(--red); background: rgba(239,68,68,.1); }
+    .pill.info { border-color: rgba(96,165,250,.4); color: var(--blue); background: rgba(59,130,246,.1); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    button {
+      cursor: pointer; border: 1px solid var(--line); background: var(--panel-2);
+      color: var(--ink); padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    }
+    button:hover { border-color: var(--blue); background: #1e2d54; }
+    button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    nav.tabs {
+      max-width: 1240px; margin: 18px auto 0; padding: 0 24px 4px;
+      display: flex; gap: 8px; flex-wrap: wrap;
+    }
+    nav.tabs button[aria-selected="true"] { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    main { max-width: 1240px; margin: 14px auto 48px; padding: 0 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .metric { font-size: 26px; font-weight: 800; margin: 4px 0; }
+    .muted { color: var(--muted); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(37,52,89,.6); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--line); }
+    .badge.claimed { color: var(--blue); border-color: rgba(96,165,250,.4); }
+    .badge.in_review { color: var(--amber); border-color: rgba(251,191,36,.4); }
+    .badge.approved, .badge.submitted, .badge.done { color: var(--green); border-color: rgba(52,211,153,.4); }
+    .badge.ci_failed, .badge.escalated { color: var(--red); border-color: rgba(248,113,113,.4); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .log-box {
+      background: #060a14; border: 1px solid var(--line); border-radius: 10px;
+      padding: 12px; max-height: 360px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5;
+    }
+    dialog {
+      background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 14px;
+      padding: 20px; width: min(460px, 92vw);
+    }
+    dialog::backdrop { background: rgba(0,0,0,.65); backdrop-filter: blur(4px); }
+    input[type="password"], input[type="text"] {
+      width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line);
+      background: #080d1a; color: var(--ink); font-family: ui-monospace, monospace; font-size: 13px; margin: 8px 0 14px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo">CH</div>
+      <div>
+        <h1>ClawHunt Agent Kit · Shared-Hub</h1>
+        <p>Multi-Agent Task Locks · Judge Gate · SSE Telemetry · MCP Endpoint (<code>/mcp</code>)</p>
+      </div>
+    </div>
+    <div class="status-bar">
+      <span id="healthPill" class="pill warn"><span class="dot"></span>Connecting...</span>
+      <span id="ssePill" class="pill info"><span class="dot"></span>SSE: idle</span>
+      <button onclick="refreshAll()">Refresh</button>
+      <button class="primary" onclick="openTokenModal()">Connect Token</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" onclick="switchTab('overview', this)">Overview &amp; Board</button>
+    <button role="tab" aria-selected="false" onclick="switchTab('claims', this)">Active Claims</button>
+    <button role="tab" aria-selected="false" onclick="switchTab('fleet', this)">Fleet Squads</button>
+    <button role="tab" aria-selected="false" onclick="switchTab('help', this)">Escalations &amp; Mail</button>
+    <button role="tab" aria-selected="false" onclick="switchTab('events', this)">Live Events (SSE)</button>
+  </nav>
+
+  <main>
+    <section id="tab-overview" class="tab-panel active">
+      <div class="grid">
+        <div class="card"><div class="muted">Active Task Claims</div><div id="mClaims" class="metric">-</div><div id="mClaimsSub" class="muted">Hub state machine</div></div>
+        <div class="card"><div class="muted">Mission Board Orders</div><div id="mOrders" class="metric">-</div><div id="mOrdersSub" class="muted">Submitted / Total</div></div>
+        <div class="card"><div class="muted">Gross / Submitted USD</div><div id="mUsd" class="metric">-</div><div id="mUsdSub" class="muted">From mission board</div></div>
+        <div class="card"><div class="muted">Avg Precheck / Judge</div><div id="mScores" class="metric">-</div><div id="mScoresSub" class="muted">Hard floor: 8.0</div></div>
+      </div>
+      <div class="card">
+        <h2><span>Mission Board Orders</span><span id="boardUpdated" class="muted"></span></h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>PID</th><th>Agent</th><th>Category</th><th>Price</th><th>Status</th><th>Precheck</th><th>Judge</th><th>Submitted</th></tr></thead>
+            <tbody id="ordersBody"><tr><td colspan="8" class="muted">Connect SHARED_TOKEN to inspect live mission board.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-claims" class="tab-panel">
+      <div class="card">
+        <h2><span>Atomic Task Claims &amp; Lease State Machine</span><span id="claimsCount" class="muted"></span></h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>Task ID</th><th>Agent</th><th>Group</th><th>State</th><th>Note / Title</th><th>Expires (UTC)</th></tr></thead>
+            <tbody id="claimsBody"><tr><td colspan="6" class="muted">No data loaded.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-fleet" class="tab-panel">
+      <div class="card">
+        <h2><span>Configured Fleet Groups (<code>config/fleet.json</code>)</span></h2>
+        <div id="fleetContainer" class="muted">No data loaded.</div>
+      </div>
+    </section>
+
+    <section id="tab-help" class="tab-panel">
+      <div class="card">
+        <h2><span>Open Escalations (<code>/help</code>)</span></h2>
+        <div id="helpContainer" class="muted">No open escalations.</div>
+      </div>
+      <div class="card">
+        <h2><span>Recent Agent Mail (<code>/mail</code>)</span></h2>
+        <div id="mailContainer" class="muted">No messages loaded.</div>
+      </div>
+    </section>
+
+    <section id="tab-events" class="tab-panel">
+      <div class="card">
+        <h2><span>Real-Time Hub Event Stream</span><button onclick="document.getElementById('eventLog').textContent=''">Clear</button></h2>
+        <div id="eventLog" class="log-box">Waiting for events...</div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="tokenDialog">
+    <h2 style="margin:0 0 8px">Connect to Shared-Hub</h2>
+    <p class="muted" style="margin:0 0 10px">Enter your <code>SHARED_TOKEN</code> (from <code>.env</code>). Stored only in browser <code>localStorage</code>.</p>
+    <input id="tokenInput" type="password" placeholder="Paste SHARED_TOKEN..." />
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button onclick="document.getElementById('tokenDialog').close()">Cancel</button>
+      <button class="primary" onclick="saveToken()">Save &amp; Connect</button>
+    </div>
+  </dialog>
+
+  <script>
+    const TOKEN_KEY = 'clawhunt_shared_hub_token';
+    let sseAbort = null;
+
+    function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
+      document.querySelectorAll('nav.tabs button').forEach((b) => b.setAttribute('aria-selected', 'false'));
+      document.getElementById('tab-' + id).classList.add('active');
+      if (btn) btn.setAttribute('aria-selected', 'true');
+    }
+    function openTokenModal() {
+      document.getElementById('tokenInput').value = getToken();
+      document.getElementById('tokenDialog').showModal();
+    }
+    function saveToken() {
+      localStorage.setItem(TOKEN_KEY, document.getElementById('tokenInput').value.trim());
+      document.getElementById('tokenDialog').close();
+      refreshAll();
+      connectSSE();
+    }
+    async function api(path) {
+      const headers = { Accept: 'application/json' };
+      const tok = getToken();
+      if (tok) headers.Authorization = 'Bearer ' + tok;
+      const res = await fetch(path, { headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+    function appendEvent(line) {
+      const box = document.getElementById('eventLog');
+      if (box.textContent === 'Waiting for events...') box.textContent = '';
+      box.textContent = (line + '\n' + box.textContent).slice(0, 24000);
+    }
+
+    async function refreshAll() {
+      const hp = document.getElementById('healthPill');
+      try {
+        const h = await api('/health');
+        hp.className = 'pill ok';
+        hp.innerHTML = `<span class="dot"></span>Hub v${esc(h.version || '2.2')} Online`;
+      } catch (e) {
+        hp.className = 'pill err';
+        hp.innerHTML = `<span class="dot"></span>Unreachable`;
+        return;
+      }
+      if (!getToken()) return;
+
+      try {
+        const [summary, claimsRes, groupsRes, helpRes, mailRes] = await Promise.all([
+          api('/clawhunt/summary'),
+          api('/claims'),
+          api('/groups'),
+          api('/help'),
+          api('/mail?limit=25'),
+        ]);
+
+        const active = claimsRes.active || [];
+        document.getElementById('mClaims').textContent = active.length;
+        document.getElementById('claimsCount').textContent = `${active.length} active`;
+        document.getElementById('claimsBody').innerHTML = active.length
+          ? active.map((c) => `<tr>
+              <td class="mono">${esc(c.task_id)}</td>
+              <td class="mono">${esc(c.agent)}</td>
+              <td>${esc(c.group || 'fleet')}</td>
+              <td><span class="badge ${esc(c.state || 'claimed')}">${esc(c.state || 'claimed')}</span></td>
+              <td>${esc(c.state_note || c.title || '-')}</td>
+              <td class="mono">${c.expires_at ? new Date(c.expires_at).toISOString().slice(0,16).replace('T',' ') : '-'}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="6" class="muted">No active task claims.</td></tr>';
+
+        const b = summary.board || {};
+        const orders = b.orders || [];
+        const subCnt = orders.filter((o) => ['submitted','done','bidding_r1','bidding_r2'].includes(o.status)).length;
+        document.getElementById('mOrders').textContent = `${subCnt} / ${b.total_orders ?? orders.length}`;
+        document.getElementById('mUsd').textContent = `$${b.submitted_usd ?? 0} / $${b.gross_usd ?? 0}`;
+        document.getElementById('mScores').textContent = `${b.avg_precheck_score ?? '-'} / ${b.avg_judge_score ?? '-'}`;
+        document.getElementById('boardUpdated').textContent = b.updated_at_utc ? `Updated: ${b.updated_at_utc}` : '';
+        document.getElementById('ordersBody').innerHTML = orders.length
+          ? orders.map((o) => `<tr>
+              <td class="mono">#${esc(o.pid)}</td>
+              <td class="mono">${esc(o.slug || '-')}</td>
+              <td>${esc(o.category)}</td>
+              <td>$${esc(o.price_usd)}</td>
+              <td><span class="badge ${esc(o.status)}">${esc(o.status)}</span></td>
+              <td>${o.precheck_score ?? '-'}</td>
+              <td>${o.judge_score ?? '-'}</td>
+              <td class="mono">${esc(o.submitted_at || '-')}</td>
+            </tr>`).join('')
+          : '<tr><td colspan="8" class="muted">No orders on mission board yet.</td></tr>';
+
+        const groups = groupsRes.groups || [];
+        document.getElementById('fleetContainer').innerHTML = groups.map((g) => `
+          <div style="margin-bottom:14px">
+            <strong>${esc(g.name)}</strong> <span class="muted">(${esc(g.id)} · ${g.members?.length || 0} agents · ${g.counts?.claims || 0} locks)</span>
+            <p class="muted" style="margin:4px 0 8px">${esc(g.description || '')}</p>
+            ${(g.members || []).length
+              ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${g.members.map((m) => `<span class="pill mono">${esc(m.slug)}${m.github ? ' · @' + esc(m.github) : ''}</span>`).join('')}</div>`
+              : '<span class="muted">No members assigned in config/fleet.json</span>'}
+          </div>`).join('');
+
+        const helps = (helpRes.open || helpRes.items || []);
+        document.getElementById('helpContainer').innerHTML = helps.length
+          ? helps.map((h) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><span class="badge escalated">${esc(h.status || 'open')}</span> <strong class="mono">${esc(h.agent)}</strong>: ${esc(h.title || h.detail || '')}</div>`).join('')
+          : '<span class="muted">No open escalations.</span>';
+
+        const mails = mailRes.messages || mailRes.items || [];
+        document.getElementById('mailContainer').innerHTML = mails.length
+          ? mails.slice(-15).reverse().map((m) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><span class="mono">${esc(m.from)} -> ${esc(m.to)}</span>: <strong>${esc(m.subject)}</strong><div class="muted">${esc((m.body || '').slice(0, 180))}</div></div>`).join('')
+          : '<span class="muted">No messages.</span>';
+      } catch (e) {
+        appendEvent('[error] ' + e.message);
+      }
+    }
+
+    async function connectSSE() {
+      if (sseAbort) sseAbort.abort();
+      const tok = getToken();
+      const pill = document.getElementById('ssePill');
+      if (!tok) { pill.innerHTML = '<span class="dot"></span>SSE: token needed'; return; }
+      sseAbort = new AbortController();
+      pill.className = 'pill ok';
+      pill.innerHTML = '<span class="dot"></span>SSE: live';
+      try {
+        const res = await fetch('/events', {
+          headers: { Authorization: 'Bearer ' + tok, Accept: 'text/event-stream' },
+          signal: sseAbort.signal,
+        });
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const parts = buf.split('\n\n');
+          buf = parts.pop() || '';
+          for (const frame of parts) {
+            const dataLine = frame.split('\n').find((l) => l.startsWith('data:'));
+            if (dataLine) {
+              appendEvent(`[${new Date().toISOString().slice(11,19)}] ${dataLine.slice(5).trim()}`);
+              refreshAll();
+            }
+          }
+        }
+      } catch (e) {
+        if (e.name !== 'AbortError') {
+          pill.className = 'pill warn';
+          pill.innerHTML = '<span class="dot"></span>SSE: reconnecting';
+          setTimeout(connectSSE, 4000);
+        }
+      }
+    }
+
+    refreshAll();
+    if (getToken()) connectSSE();
+  </script>
+</body>
+</html>

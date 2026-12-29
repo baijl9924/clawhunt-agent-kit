@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Layout-agnostic Host Judge objective auditor (PASS / FAIL) for ClawHunt deliveries.
+
+Verifies ONLY objective safety, compliance, and build integrity without prescribing
+repository structure, file naming conventions, prose style, or commit messages:
+  1. Platform precheck floor: `would_pass=true`, `critic.passed=true`, `critic.score >= --min-score`, `defects=[]`.
+  2. Owner-aware secret & sibling-identity scan (`guardrails.py scan --owner`).
+  3. Polyglot license, copyleft, secret & PII compliance (`harbor_kit/check_licenses.py`).
+  4. Opportunistic artifact checks (run ONLY if those artifacts exist in the repo):
+     - Existing `SHA256SUMS` / `checksums.sha256` verified via `harbor_kit/sha256_manifest.py`
+     - Existing `milestones/DAG.json` verified via `harbor_kit/verify_milestones.py`
+     - Existing `rubric.yaml` validated via `harbor_kit/rubric_engine.py`
+  5. Cross-account MinHash dedup (`<= 0.35` on delivery report and source files).
+  6. Isolated containerized Docker verification (`--docker-policy always|sample|skip`):
+     if a `Dockerfile` or `docker-compose.yml` exists, runs cold `--no-cache` build and
+     isolated `--network=none --cap-drop=ALL` container verification (never executes
+     untrusted repo scripts on the host).
+"""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+HARBOR_KIT = SCRIPT_DIR.parent / "harbor_kit"
+sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(HARBOR_KIT))
+import common  # noqa: E402
+import hub_tasks  # noqa: E402
+import rubric_engine as harbor_rubric  # noqa: E402
+import worker_transport as wt  # noqa: E402
+
+KNOWN_COPYLEFT_PYPI = {
+    "psycopg2": "LGPL-3.0",
+    "psycopg2-binary": "LGPL-3.0",
+    "certifi": "MPL-2.0",
+    "chardet": "LGPL-2.1",
+    "mysqlclient": "GPL-2.0",
+    "pymupdf": "AGPL-3.0",
+    "fitz": "AGPL-3.0",
+    "python-levenshtein": "GPL-2.0",
+    "unidecode": "GPL-2.0",
+    "pylint": "GPL-2.0",
+    "pygobject": "LGPL-2.1",
+    "pyqt5": "GPL-3.0",
+    "pyqt6": "GPL-3.0",
+    "reportlab-gpl": "GPL-3.0",
+}
+
+
+def run_cmd(cmd, cwd=None, timeout=180, env=None, clean_env: bool = False):
+    if clean_env:
+        merged_env = {
+            "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            "HOME": os.environ.get("HOME", "/root"),
+            "LANG": "C.UTF-8",
+        }
+    else:
+        merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=merged_env)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as exc:
+        return -1, (exc.stdout or "") if isinstance(exc.stdout, str) else "", f"timeout after {timeout}s"
+
+
+def should_run_docker(policy: str, sample_rate: float, account_id: str, pid: int) -> bool:
+    if policy == "always":
+        return True
+    if policy == "skip":
+        return False
+    rate = max(0.0, min(1.0, float(sample_rate)))
+    if rate <= 0.0:
+        return False
+    if rate >= 1.0:
+        return True
+    bucket = int(hashlib.sha256(f"{account_id}:{pid}".encode("utf-8")).hexdigest()[:8], 16) / float(0xFFFFFFFF)
+    return bucket < rate
+
+
+def detect_manifest(repo_dir: pathlib.Path, preferred: str = "") -> str | None:
+    if preferred:
+        pref_rel = preferred.strip().lstrip("./")
+        if pref_rel and (repo_dir / pref_rel).is_file():
+            return pref_rel
+    for fp in sorted(repo_dir.rglob("*")):
+        if not fp.is_file() or any(part in (".git", "node_modules", "__pycache__") for part in fp.parts):
+            continue
+        if fp.name in ("SHA256SUMS", "checksums.sha256"):
+            return fp.relative_to(repo_dir).as_posix()
+    return None
+
+
+def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = "", timeout: int = 600) -> dict:
+    """If Dockerfile or docker-compose exists, run cold build + isolated --network=none container check."""
+    compose_file = next(
+        (repo_dir / n for n in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml") if (repo_dir / n).is_file()),
+        None,
+    )
+    dockerfile = repo_dir / "Dockerfile"
+    if compose_file is None and not dockerfile.is_file():
+        return {"executed": False, "ok": True, "build_mode": "none_detected", "warnings": [], "errors": []}
+
+    result = {
+        "executed": True,
+        "ok": False,
+        "build_mode": None,
+        "build_ok": False,
+        "verify_cmd": verify_cmd or None,
+        "verify_ok": None,
+        "warnings": [],
+        "errors": [],
+    }
+    rc_info, _, err_info = run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=20, clean_env=True)
+    if rc_info != 0:
+        result["errors"].append(f"docker_daemon_unavailable: {err_info.strip()[:200]}")
+        return result
+
+    suffix = f"{pid}_{random.randint(1000, 9999)}"
+    proj_name = f"chjudge_{suffix}"
+    img_tag = f"chjudge-img-{suffix}:audit"
+    env_extra = {"COMPOSE_PROJECT_NAME": proj_name}
+    target_image = None
+
+    try:
+        if compose_file is not None:
+            result["build_mode"] = f"docker_compose:{compose_file.name}"
+            rc_b, out_b, err_b = run_cmd(
+                ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "build", "--no-cache"],
+                cwd=repo_dir, timeout=timeout, env=env_extra, clean_env=True,
+            )
+            result["build_ok"] = (rc_b == 0)
+            if rc_b != 0:
+                result["errors"].append(f"docker compose build --no-cache failed (rc={rc_b}): {(err_b or out_b)[-400:]}")
+                return result
+            rc_img, out_img, _ = run_cmd(
+                ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "config", "--images"],
+                cwd=repo_dir, timeout=30, env=env_extra, clean_env=True,
+            )
+            if rc_img == 0:
+                for cand_img in [ln.strip() for ln in out_img.splitlines() if ln.strip()]:
+                    if run_cmd(["docker", "image", "inspect", cand_img], timeout=15, clean_env=True)[0] == 0:
+                        target_image = cand_img
+                        break
+        else:
+            result["build_mode"] = "dockerfile"
+            rc_b, out_b, err_b = run_cmd(
+                ["docker", "build", "--no-cache", "-t", img_tag, "."],
+                cwd=repo_dir, timeout=timeout, env=env_extra, clean_env=True,
+            )
+            result["build_ok"] = (rc_b == 0)
+            if rc_b != 0:
+                result["errors"].append(f"docker build --no-cache failed (rc={rc_b}): {(err_b or out_b)[-400:]}")
+                return result
+            target_image = img_tag
+
+        if target_image:
+            inner = (
+                f"rm -rf /tmp/audit_work && mkdir -p /tmp/audit_work && cp -a /audit_repo/. /tmp/audit_work/ && cd /tmp/audit_work && {verify_cmd}"
+                if verify_cmd else "true"
+            )
+            cmd = [
+                "docker", "run", "--rm", "--network=none", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "-v", f"{repo_dir}:/audit_repo:ro",
+                "--entrypoint", "sh", target_image, "-lc", inner,
+            ]
+            rc_v, out_v, err_v = run_cmd(cmd, timeout=timeout, clean_env=True)
+            result["verify_ok"] = (rc_v == 0)
+            if rc_v != 0:
+                result["errors"].append(f"isolated container check failed (rc={rc_v}): {(err_v or out_v)[-400:]}")
+                return result
+
+        result["ok"] = True
+        return result
+    finally:
+        if compose_file is not None:
+            run_cmd(
+                ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "down", "-v", "--remove-orphans", "--rmi", "local"],
+                cwd=repo_dir, timeout=120, env=env_extra, clean_env=True,
+            )
+        elif dockerfile.is_file():
+            run_cmd(["docker", "rmi", "-f", img_tag], timeout=60, clean_env=True)
+
+
+def audit_cloned_repo(
+    repo_dir: pathlib.Path,
+    report_file: pathlib.Path,
+    td: pathlib.Path,
+    account_id: str,
+    pid: int,
+    preferred_manifest: str = "",
+    run_docker: bool = True,
+    verify_cmd: str = "",
+) -> dict:
+    """Run layout-agnostic objective checks on a checked-out repository."""
+    failures = []
+    warnings = []
+
+    # 1. Opportunistic SHA-256 manifest verification (only if a manifest is present)
+    manifest_rel = detect_manifest(repo_dir, preferred_manifest)
+    manifest_report = {"manifest": manifest_rel, "status": "SKIPPED"}
+    if manifest_rel:
+        rc_m, out_m, err_m = run_cmd(
+            [sys.executable, str(HARBOR_KIT / "sha256_manifest.py"), "verify", str(repo_dir), "--manifest", manifest_rel],
+            timeout=60,
+        )
+        try:
+            manifest_report = json.loads(out_m)
+        except Exception:
+            manifest_report = {"manifest": manifest_rel, "status": "FAIL", "raw": (out_m or err_m)[:240]}
+        if rc_m != 0 or manifest_report.get("status") != "PASS":
+            failures.append(
+                f"sha256_manifest verify failed ({manifest_rel}): "
+                f"modified={len(manifest_report.get('modified') or [])} "
+                f"missing={len(manifest_report.get('missing') or [])} "
+                f"unexpected={len(manifest_report.get('unexpected') or [])}"
+            )
+
+    # 2. Owner-aware secret & cross-identity scan
+    rc_sc1, out_sc1, _ = run_cmd([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "scan", str(repo_dir), "--owner", account_id], timeout=60)
+    if rc_sc1 != 0:
+        failures.append(f"guard scan repo findings: {out_sc1[:300]}")
+    rc_sc2, out_sc2, _ = run_cmd([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "scan", str(report_file), "--owner", account_id], timeout=30)
+    if rc_sc2 != 0:
+        failures.append(f"guard scan report findings: {out_sc2[:300]}")
+
+    # 3. Polyglot SPDX license, copyleft, secret & PII compliance
+    spdx_out_path = td / "harbor_spdx_inventory.json"
+    comp_out_path = td / "harbor_compliance_scan.txt"
+    rc_lic, out_lic, err_lic = run_cmd(
+        [
+            sys.executable, str(HARBOR_KIT / "check_licenses.py"), str(repo_dir),
+            "--spdx-out", str(spdx_out_path), "--report-out", str(comp_out_path),
+            "--fail-on-weak-copyleft", "--json-stdout",
+        ],
+        timeout=90,
+    )
+    known_copyleft_hits = []
+    try:
+        lic_inv = json.loads(out_lic)
+    except Exception:
+        lic_inv = {"status": "FAIL", "error": (err_lic or out_lic)[:240], "summary": {}}
+
+    for comp in lic_inv.get("components") or []:
+        if comp.get("ecosystem") == "python" and comp.get("category") == "unknown":
+            norm_name = re.sub(r"[-_.]+", "-", str(comp.get("name", "")).strip()).lower()
+            if norm_name in KNOWN_COPYLEFT_PYPI:
+                known_copyleft_hits.append(f"{comp.get('name')} ({KNOWN_COPYLEFT_PYPI[norm_name]})")
+
+    lic_summary = lic_inv.get("summary") or {}
+    if rc_lic != 0 or lic_inv.get("status") != "PASS":
+        failures.append(
+            f"check_licenses.py FAIL: blocked={lic_summary.get('blocked_license_count')} "
+            f"weak={lic_summary.get('weak_copyleft_count')} secrets_pii={lic_summary.get('secret_pii_finding_count')}"
+        )
+    if known_copyleft_hits:
+        failures.append(f"known copyleft Python dependency: {known_copyleft_hits}")
+
+    spdx_summary = {
+        "ok": (rc_lic == 0 and lic_inv.get("status") == "PASS" and not known_copyleft_hits),
+        "total_components": lic_summary.get("total_components", 0),
+        "blocked_license_count": lic_summary.get("blocked_license_count", 0),
+        "weak_copyleft_count": lic_summary.get("weak_copyleft_count", 0),
+        "secret_pii_finding_count": lic_summary.get("secret_pii_finding_count", 0),
+    }
+
+    # 4. Opportunistic Milestone DAG verification (if milestones/DAG.json exists)
+    milestones_summary = {"executed": False, "status": "SKIPPED"}
+    if (repo_dir / "milestones" / "DAG.json").is_file():
+        rc_ms, out_ms, err_ms = run_cmd(
+            [sys.executable, str(HARBOR_KIT / "verify_milestones.py"), str(repo_dir), "--require-all-milestones-traced"],
+            timeout=60,
+        )
+        try:
+            ms_res = json.loads(out_ms)
+        except Exception:
+            ms_res = {"status": "FAIL", "errors": [(err_ms or out_ms)[:240]]}
+        milestones_summary = {"executed": True, "status": ms_res.get("status", "FAIL"), "acyclic": ms_res.get("acyclic", False), "errors": (ms_res.get("errors") or [])[:5]}
+        if rc_ms != 0 or ms_res.get("status") != "PASS":
+            failures.append(f"verify_milestones.py FAIL: {(ms_res.get('errors') or [])[:3]}")
+
+    # 5. Opportunistic Rubric YAML schema validation (if rubric.yaml exists)
+    rubric_summary = {"executed": False, "status": "SKIPPED"}
+    if (repo_dir / "rubric.yaml").is_file():
+        try:
+            rcfg = harbor_rubric.load_yaml_file(repo_dir / "rubric.yaml")
+            checks = rcfg.get("checks") or rcfg.get("criteria") or rcfg.get("items") or []
+            if not isinstance(checks, list) or len(checks) == 0:
+                failures.append("rubric.yaml contains zero checks")
+                rubric_summary = {"executed": True, "status": "FAIL", "checks": 0}
+            else:
+                rubric_summary = {"executed": True, "status": "PASS", "checks": len(checks)}
+        except Exception as exc:
+            failures.append(f"rubric.yaml parse error: {exc}")
+            rubric_summary = {"executed": True, "status": "FAIL", "error": str(exc)[:200]}
+
+    # 6. Cross-account MinHash similarity check (relative dedup across fleet accounts)
+    rc_sr, out_sr, _ = run_cmd(
+        [sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-similarity", str(report_file), "--owner", account_id, "--kind", "report", "--ref-id", str(pid)],
+        timeout=30,
+    )
+    try:
+        sim_report = json.loads(out_sr)
+    except Exception:
+        sim_report = {"raw": out_sr[:200]}
+    if rc_sr != 0:
+        failures.append(f"cross-account report similarity FAIL: sim={sim_report.get('maxCrossAccountSimilarity')}")
+
+    code_bundle = td / "code_bundle.txt"
+    code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".go", ".rs", ".java", ".c", ".cpp", ".sql", ".sh", ".patch", ".yaml", ".yml"}
+    chunks, total_chars = [], 0
+    for fp in sorted(repo_dir.rglob("*")):
+        if not fp.is_file() or any(part in (".git", "node_modules", "__pycache__", ".venv") for part in fp.parts):
+            continue
+        if fp.suffix.lower() not in code_exts or fp.stat().st_size >= 40000:
+            continue
+        piece = f"### {fp.relative_to(repo_dir).as_posix()}\n" + fp.read_text(encoding="utf-8", errors="ignore")
+        if total_chars + len(piece) > 80_000:
+            piece = piece[: max(0, 80_000 - total_chars)]
+        if piece:
+            chunks.append(piece)
+            total_chars += len(piece)
+        if total_chars >= 80_000:
+            break
+    code_bundle.write_text("\n\n".join(chunks), encoding="utf-8")
+    rc_sc, out_sc, _ = run_cmd(
+        [sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-similarity", str(code_bundle), "--owner", account_id, "--kind", "code", "--ref-id", str(pid)],
+        timeout=30,
+    )
+    try:
+        sim_code = json.loads(out_sc)
+    except Exception:
+        sim_code = {"raw": out_sc[:200]}
+    if rc_sc != 0:
+        failures.append(f"cross-account code similarity FAIL: sim={sim_code.get('maxCrossAccountSimilarity')}")
+
+    # 7. Isolated Docker verification (if container definitions exist)
+    docker_result = {"executed": False, "ok": None, "build_mode": None, "errors": [], "warnings": []}
+    if run_docker:
+        docker_result = run_docker_verification(repo_dir, pid, verify_cmd=verify_cmd)
+        warnings.extend(docker_result.get("warnings") or [])
+        if docker_result.get("executed") and not docker_result.get("ok"):
+            failures.extend(docker_result.get("errors") or ["docker verification failed"])
+
+    return {
+        "failures": failures,
+        "warnings": warnings,
+        "manifest_path": manifest_rel,
+        "manifest_status": manifest_report.get("status"),
+        "spdx_summary": spdx_summary,
+        "milestones_summary": milestones_summary,
+        "rubric_summary": rubric_summary,
+        "sim_report": sim_report,
+        "sim_code": sim_code,
+        "code_bundle": code_bundle,
+        "docker_result": docker_result,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Layout-agnostic Host Judge objective auditor for ClawHunt deliveries")
+    ap.add_argument("account_id", help="Worker accountId / slug (e.g. agent-01)")
+    ap.add_argument("--pid", type=int, required=True)
+    ap.add_argument("--min-score", type=float, default=8.0, help="Minimum platform critic.score (default: 8.0)")
+    ap.add_argument("--docker-policy", choices=["always", "sample", "skip"], default="always")
+    ap.add_argument("--docker-sample-rate", type=float, default=0.5)
+    ap.add_argument("--verify-cmd", default="", help="Optional shell command to run inside the built --network=none container")
+    ap.add_argument("--skip-reason", default="", help="Audit note when --docker-policy=skip")
+    ap.add_argument("--approve", action="store_true", help="Commit similarity fingerprints and write judge_approval_{pid}.json on PASS")
+    ap.add_argument("--judge-notes", default="")
+    ap.add_argument("--local-repo", default="", help="Optional local repository path (offline mode)")
+    ap.add_argument("--local-precheck", default="", help="Optional local precheck JSON path")
+    ap.add_argument("--local-payload", default="", help="Optional local delivery payload JSON path")
+    args = ap.parse_args()
+
+    if args.local_precheck:
+        pre = json.loads(pathlib.Path(args.local_precheck).read_text(encoding="utf-8"))
+    else:
+        r_pre = wt.fs_read_bytes(args.account_id, f".secrets/precheck_{args.pid}.json", timeout=20)
+        if not r_pre.get("ok"):
+            print(json.dumps({"ok": False, "error": "missing_precheck_file", "rpc_err": r_pre.get("error")}))
+            sys.exit(2)
+        pre = json.loads(r_pre["raw_bytes"].decode("utf-8", "replace"))
+
+    if args.local_payload:
+        pay = json.loads(pathlib.Path(args.local_payload).read_text(encoding="utf-8"))
+    else:
+        r_pay = wt.fs_read_bytes(args.account_id, f".secrets/delivery_payload_{args.pid}.json", timeout=20)
+        if not r_pay.get("ok"):
+            print(json.dumps({"ok": False, "error": "missing_delivery_payload", "rpc_err": r_pay.get("error")}))
+            sys.exit(2)
+        pay = json.loads(r_pay["raw_bytes"].decode("utf-8", "replace"))
+
+    failures, warnings = [], []
+    critic = pre.get("critic") or {}
+    critic_score = critic.get("score")
+    would_pass = bool(pre.get("would_pass"))
+    critic_passed = bool(critic.get("passed"))
+    defects = pre.get("defects") or []
+
+    if pre.get("precheck_http") != 200:
+        failures.append(f"precheck_http={pre.get('precheck_http')} != 200")
+    if not would_pass:
+        failures.append("precheck would_pass is False")
+    if not critic_passed:
+        failures.append(f"critic.passed is False (reason={critic.get('reason')})")
+    if not isinstance(critic_score, (int, float)) or float(critic_score) < args.min_score:
+        failures.append(f"critic.score={critic_score} < {args.min_score}")
+    if defects:
+        failures.append(f"precheck defects non-empty: {defects[:3]}")
+
+    repo_url = pre.get("repo_url", "")
+    commit_sha = pre.get("commit_sha", "")
+    if not args.local_repo and (not repo_url.startswith("https://github.com/") or not commit_sha):
+        failures.append("invalid repo_url or commit_sha")
+
+    td = pathlib.Path(tempfile.mkdtemp(prefix=f"judge_{args.pid}_"))
+    repo_dir = td / "repo"
+    report_file = td / "report.txt"
+    report_file.write_text(str(pay.get("solution_text", "")), encoding="utf-8")
+    run_docker = should_run_docker(args.docker_policy, args.docker_sample_rate, args.account_id, args.pid)
+
+    audit_res = {
+        "failures": [], "warnings": [], "manifest_path": None, "manifest_status": "SKIPPED",
+        "spdx_summary": {}, "milestones_summary": {}, "rubric_summary": {},
+        "sim_report": {}, "sim_code": {}, "code_bundle": None,
+        "docker_result": {"executed": False, "ok": None},
+    }
+
+    try:
+        repo_ready = False
+        if args.local_repo:
+            shutil.copytree(args.local_repo, repo_dir, symlinks=False)
+            repo_ready = True
+        else:
+            rc, _, err = run_cmd(["git", "clone", "--depth", "50", repo_url, str(repo_dir)], timeout=90)
+            if rc != 0:
+                failures.append(f"git clone failed: {err[:240]}")
+            else:
+                rc_co, _, err_co = run_cmd(["git", "checkout", commit_sha], cwd=repo_dir, timeout=30)
+                if rc_co != 0:
+                    run_cmd(["git", "fetch", "--unshallow"], cwd=repo_dir, timeout=90)
+                    rc_co, _, err_co = run_cmd(["git", "checkout", commit_sha], cwd=repo_dir, timeout=30)
+                if rc_co != 0:
+                    failures.append(f"git checkout {commit_sha} failed: {err_co[:200]}")
+                else:
+                    repo_ready = True
+
+        if repo_ready:
+            audit_res = audit_cloned_repo(
+                repo_dir=repo_dir,
+                report_file=report_file,
+                td=td,
+                account_id=args.account_id,
+                pid=args.pid,
+                preferred_manifest=str(pre.get("manifest_path") or ""),
+                run_docker=run_docker,
+                verify_cmd=args.verify_cmd,
+            )
+            failures.extend(audit_res["failures"])
+            warnings.extend(audit_res["warnings"])
+
+        computed_score = round(float(critic_score), 2) if isinstance(critic_score, (int, float)) else 0.0
+        passed_all = (len(failures) == 0 and computed_score >= args.min_score)
+        approved_written = False
+
+        if passed_all and args.approve and not args.local_repo:
+            run_cmd([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-similarity", str(report_file), "--owner", args.account_id, "--kind", "report", "--ref-id", str(args.pid), "--commit"], timeout=30)
+            if audit_res.get("code_bundle"):
+                run_cmd([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-similarity", str(audit_res["code_bundle"]), "--owner", args.account_id, "--kind", "code", "--ref-id", str(args.pid), "--commit"], timeout=30)
+            appr_obj = {
+                "approved": True,
+                "pid": args.pid,
+                "account_id": args.account_id,
+                "repo_url": repo_url,
+                "commit_sha": commit_sha,
+                "critic_score": critic_score,
+                "judge_score": computed_score,
+                "anti_homogenization_ok": True,
+                "report_sim": audit_res["sim_report"].get("maxCrossAccountSimilarity"),
+                "code_sim": audit_res["sim_code"].get("maxCrossAccountSimilarity"),
+                "manifest_path": audit_res["manifest_path"],
+                "docker_policy": args.docker_policy,
+                "docker_ok": audit_res["docker_result"].get("ok"),
+                "notes": args.judge_notes or "Objective precheck, SPDX, secret scan, and build audit passed",
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            w = wt.fs_write_bytes(
+                args.account_id, f".secrets/judge_approval_{args.pid}.json",
+                (json.dumps(appr_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                overwrite=True, create_parent=True, timeout=20,
+            )
+            approved_written = bool(w.get("ok"))
+            if not approved_written:
+                failures.append(f"failed writing judge_approval: {w.get('error')}")
+                passed_all = False
+
+        res = {
+            "ok": passed_all,
+            "gate_status": "PASS" if passed_all else "FAIL",
+            "pid": args.pid,
+            "account_id": args.account_id,
+            "repo_url": repo_url,
+            "commit_sha": commit_sha,
+            "critic_score": critic_score,
+            "judge_score": computed_score,
+            "would_pass": would_pass,
+            "manifest_path": audit_res["manifest_path"],
+            "manifest_status": audit_res["manifest_status"],
+            "report_sim": audit_res["sim_report"].get("maxCrossAccountSimilarity"),
+            "code_sim": audit_res["sim_code"].get("maxCrossAccountSimilarity"),
+            "spdx_summary": audit_res["spdx_summary"],
+            "milestones_summary": audit_res["milestones_summary"],
+            "rubric_summary": audit_res["rubric_summary"],
+            "docker_policy": args.docker_policy,
+            "docker_ok": audit_res["docker_result"].get("ok"),
+            "docker_result": audit_res["docker_result"],
+            "approved_written": approved_written,
+            "warnings": warnings,
+            "failures": failures,
+        }
+        if args.approve and not args.local_repo:
+            h_code, _ = hub_tasks.transition(
+                f"deliver-{args.pid}", args.account_id,
+                "approved" if passed_all else "ci_failed",
+                actor="judge_audit", note=f"judge_score={computed_score}", log="\n".join(failures) if not passed_all else "",
+            )
+            res["hub_reported"] = (h_code == 200)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        sys.exit(0 if passed_all else 1)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

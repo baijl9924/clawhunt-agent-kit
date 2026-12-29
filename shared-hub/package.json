@@ -1,0 +1,14 @@
+{
+  "name": "clawhunt-shared-hub",
+  "version": "2.2.0",
+  "description": "Zero-dependency multi-agent coordination hub, task state machine, SSE event stream, MCP server, and Web Dashboard for ClawHunt Agent Kit.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test server.test.mjs"
+  }
+}

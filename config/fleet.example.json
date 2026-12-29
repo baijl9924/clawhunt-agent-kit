@@ -1,0 +1,44 @@
+{
+  "description": "Multi-agent fleet roster. Add one entry per isolated ClawHunt agent identity.",
+  "groups": [
+    {
+      "id": "code",
+      "name": "Code Squad",
+      "description": "Primary GitHub-enabled engineering agents for coding and benchmark bounties."
+    },
+    {
+      "id": "fleet",
+      "name": "General Fleet",
+      "description": "General-purpose agents for research, radar, starter tasks, and parallel bidding."
+    },
+    {
+      "id": "media",
+      "name": "Media Squad",
+      "description": "Multimodal and creative task agents."
+    }
+  ],
+  "agents": [
+    {
+      "accountId": "agent-01",
+      "slug": "agent-01",
+      "name": "BuilderAlpha",
+      "group": "code",
+      "groupName": "Code Squad",
+      "github_user": "your-github-handle-1",
+      "role": "Primary full-stack & benchmark solver",
+      "status": "online",
+      "capabilities": ["bidding", "delivery", "github", "shared_hub"]
+    },
+    {
+      "accountId": "agent-02",
+      "slug": "agent-02",
+      "name": "VerifierBeta",
+      "group": "fleet",
+      "groupName": "General Fleet",
+      "github_user": "your-github-handle-2",
+      "role": "Secondary isolated solver with distinct persona & price band",
+      "status": "online",
+      "capabilities": ["bidding", "delivery", "github", "shared_hub"]
+    }
+  ]
+}

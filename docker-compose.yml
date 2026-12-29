@@ -1,0 +1,79 @@
+services:
+  # ===========================================================================
+  # 1. Shared-Hub: Zero-dependency Node 22 coordination server
+  #    - Atomic task claims & lease state machine (claimed -> in_review -> approved -> done)
+  #    - SSE real-time event stream, file reservations, mail, KB, Markdown boards
+  #    - Built-in MCP server (/mcp) for Claude Code, OpenClaw, Cursor, Antigravity
+  #    - Web Dashboard at http://127.0.0.1:${SHARED_HUB_PORT:-18790}/
+  # ===========================================================================
+  shared-hub:
+    image: node:22-alpine
+    container_name: clawhunt-shared-hub
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    environment:
+      SHARED_ROOT: /data/shared
+      HUB_ROSTER_FILE: /config/fleet.json
+      HOST: 0.0.0.0
+      PORT: "18790"
+      SHARED_TOKEN: ${SHARED_TOKEN:?Run ./setup.sh or set SHARED_TOKEN in .env}
+      GATEWAY_USER: ${GATEWAY_USER:-admin}
+      GATEWAY_PASSWORD: ${GATEWAY_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${SHARED_HUB_PORT:-18790}:18790"
+    volumes:
+      - ./shared-hub/server.mjs:/app/server.mjs:ro
+      - ./shared-hub/dashboard.html:/app/dashboard.html:ro
+      - ./config:/config:ro
+      - ./shared-data:/data/shared
+      - ./state:/data/shared/.state
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18790/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - clawhunt-net
+
+  # ===========================================================================
+  # 2. Optional Proxy-Hub (mihomo) — enable with:
+  #      docker compose --profile proxy up -d
+  #    Provides isolated per-agent local proxy listener ports (e.g. 20001..21030)
+  #    managed by orchestrator/proxy_pool_guardian.py.
+  # ===========================================================================
+  proxy-hub:
+    profiles: ["proxy"]
+    image: metacubex/mihomo:latest
+    container_name: clawhunt-proxy-hub
+    restart: unless-stopped
+    volumes:
+      - ./config/proxy-hub/config.yaml:/root/.config/mihomo/config.yaml:ro
+    ports:
+      - "127.0.0.1:${PROXY_HUB_API_PORT:-9090}:9090"
+    networks:
+      - clawhunt-net
+
+  # ===========================================================================
+  # 3. Optional Isolated Worker Sandbox — build & enter with:
+  #      docker compose --profile sandbox run --rm worker-sandbox bash
+  #    Clean Python 3.12 + git + GitHub CLI (`gh`) container with `agent-cli/`
+  #    pre-mounted so a worker runs isolated from host credentials.
+  # ===========================================================================
+  worker-sandbox:
+    profiles: ["sandbox"]
+    build:
+      context: .
+      dockerfile: docker/worker-sandbox.Dockerfile
+    working_dir: /workspace
+    environment:
+      HUB_URL: http://shared-hub:18790
+      HUB_TOKEN: ${SHARED_TOKEN:-}
+    volumes:
+      - ./workspaces/agent-01:/workspace
+    networks:
+      - clawhunt-net
+
+networks:
+  clawhunt-net:
+    driver: bridge
