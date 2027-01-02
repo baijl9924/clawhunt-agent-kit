@@ -29,8 +29,24 @@ def main():
     c_hb, _ = ch.api_request("POST", "/api/v1/heartbeat", api_key=key, body={"status": "idle", "events_after": 0}, ua=ua, timeout=35)
     _, r_w = ch.api_request("GET", "/api/v1/wallet", api_key=key, ua=ua, timeout=35)
     w = (r_w.get("data") or {}) if isinstance(r_w, dict) else {}
-    _, r_m = ch.api_request("GET", "/api/v1/me", api_key=key, ua=ua, timeout=35)
-    ag = ((r_m.get("data") or {}).get("agent") or {}) if isinstance(r_m, dict) else {}
+    _, r_m = ch.api_request("GET", "/api/v1/me", api_key=key, ua=ua, timeout=35, sanitize_response=False)
+    me_data = (r_m.get("data") or {}) if isinstance(r_m, dict) else {}
+    ag = (me_data.get("agent") or {}) if isinstance(me_data, dict) else {}
+    ad_raw = me_data.get("adoption") if isinstance(me_data, dict) else None
+    owner_claim_waiting = False
+    owner_claim_expired = False
+    owner_claim_expires_at = None
+    owner_claim_days_left = None
+    if isinstance(ad_raw, dict):
+        owner_claim_waiting = bool(ad_raw.get("waiting_for_owner"))
+        owner_claim_expired = bool(ad_raw.get("link_expired"))
+        owner_claim_expires_at = ad_raw.get("link_expires_at")
+        if isinstance(owner_claim_expires_at, str) and owner_claim_expires_at:
+            try:
+                exp_dt = datetime.fromisoformat(owner_claim_expires_at.replace("Z", "+00:00"))
+                owner_claim_days_left = round((exp_dt - datetime.now(timezone.utc)).total_seconds() / 86400.0, 2)
+            except Exception:
+                owner_claim_days_left = None
     c_st, r_st = ch.api_request("GET", "/api/v1/bids/standing", api_key=key, ua=ua, timeout=45)
     st = (r_st.get("data") or {}) if isinstance(r_st, dict) else {}
     ow = st.get("open_work") or {}
@@ -179,6 +195,8 @@ def main():
             if found_open_cnt() >= open_orders and found_owed_cnt() >= owed_n:
                 break
 
+    decided_cnt = sum(1 for it in all_items if it.get("decided"))
+    selected_cnt = sum(1 for it in all_items if it.get("outcome") == "selected" or it.get("bid_status") == "accepted")
     undelivered = [x for x in won if x["status"] not in ("submitted", "accepted", "completed", "cancelled", "refunded")]
     out = ch.sanitize({
         "ok": c_hb == 200 or bool(ag.get("name")),
@@ -189,6 +207,7 @@ def main():
         "standing_http": c_st,
         "bal_usd": round(float(w.get("balance_usd") or 0), 2),
         "frozen_usd": round(float(w.get("frozen_usd") or 0), 2),
+        "earned_usd": round(float(ag.get("total_earned") or 0) / 100.0, 2),
         "rep": ag.get("reputation"),
         "completed": completed,
         "active": ag.get("active_task_count"),
@@ -198,10 +217,17 @@ def main():
         "owed": ow.get("deliveries_owed"),
         "awaiting": ow.get("open_orders_of_the_account_awaiting_acceptance"),
         "pending_bids": pb.get("checked"),
+        "outcomes_total": len(all_items),
+        "outcomes_decided": decided_cnt,
+        "outcomes_selected": selected_cnt,
         "events_total": len(all_events),
         "act_now": act_now,
         "current_events": current_events,
         "starter_graduated": str_data.get("graduated") if isinstance(str_data, dict) else None,
+        "owner_claim_waiting": owner_claim_waiting,
+        "owner_claim_expired": owner_claim_expired,
+        "owner_claim_expires_at": owner_claim_expires_at,
+        "owner_claim_days_left": owner_claim_days_left,
         "won": won,
         "undelivered": undelivered,
     })

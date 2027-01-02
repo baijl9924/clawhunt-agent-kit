@@ -39,6 +39,7 @@ VERIFY_MILESTONES = KIT_DIR / "verify_milestones.py"
 RUBRIC_ENGINE = KIT_DIR / "rubric_engine.py"
 SHA256_MANIFEST = KIT_DIR / "sha256_manifest.py"
 RUN_AUDIT_SH = KIT_DIR / "run_audit.sh"
+TEMPLATE_MD = KIT_DIR / "LICENSE_AND_PROVENANCE.template.md"
 
 
 def run_cli(script: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -140,10 +141,10 @@ class TestCheckLicenses(unittest.TestCase):
             root / "tests/fixtures/synthetic_users.json",
             json.dumps({"phone": synth_phone, "resident_id": synth_id}),
         )
-        # Drop a minimal MIT license notice at repo root (must classify as MIT, not copyleft)
+        # Drop rendered LICENSE_AND_PROVENANCE.md at repo root (must classify as MIT, not copyleft)
         _write_text(
             root / "LICENSE_AND_PROVENANCE.md",
-            "# License\n\nSPDX-License-Identifier: MIT\n\nReleased under the MIT License.\n",
+            TEMPLATE_MD.read_text(encoding="utf-8"),
         )
         _write_text(root / "src/main.py", "def add(a: int, b: int) -> int:\n    return a + b\n")
 
@@ -584,7 +585,28 @@ class TestSha256Manifest(unittest.TestCase):
             self.assertEqual(miss_data["missing"], ["README.md"])
 
 
-class TestBashOrchestrator(unittest.TestCase):
+class TestTemplateAndBashOrchestrator(unittest.TestCase):
+    def test_provenance_template_outbound_rules(self) -> None:
+        text = TEMPLATE_MD.read_text(encoding="utf-8")
+        # Zero em-dashes, en-dashes, Chinese dashes, Unicode bullets, spaced double-hyphens, arrows
+        for forbidden, label in (
+            ("\u2014", "em-dash"),
+            ("\u2013", "en-dash"),
+            ("\u2014\u2014", "Chinese dash"),
+            ("\u2022", "Unicode bullet"),
+            (" -- ", "spaced double hyphen"),
+            ("\u2192", "Unicode arrow"),
+        ):
+            self.assertNotIn(forbidden, text, msg=f"template must not contain {label}")
+
+        # Zero bold-label bullets (`- **Label**: ...` or `1. **Label**: ...`)
+        bold_bullet = re.search(r"^\s*(?:[-*]|\d+\.)\s+\*\*[^*]+\*\*", text, re.M)
+        self.assertIsNone(bold_bullet, msg="template must not contain bold-label bullets")
+
+        # Required legal grant concepts present
+        for phrase in ("MIT License", "training", "evaluation", "derivative works", "SHA256SUMS"):
+            self.assertIn(phrase.lower(), text.lower())
+
     def test_run_audit_sh_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -634,6 +656,155 @@ checks:
             self.assertTrue((root / "audit/milestones_report.json").is_file())
             self.assertTrue((root / "audit/rubric_report.json").is_file())
             self.assertTrue((root / "audit/SHA256SUMS").is_file())
+
+
+class TestDeliveryGates(unittest.TestCase):
+    def _build_heavy_b4_repo(self, root: Path) -> None:
+        # 10 business source files across domain modules with >= 1200 unique SLOC & >= 35KB + Postgres/Redis wiring
+        modules = [
+            "src/app/ledger.py",
+            "src/app/clearing.py",
+            "src/app/settlement.py",
+            "src/app/reconcile.py",
+            "src/app/audit_chain.py",
+            "src/app/policy_engine.py",
+            "src/app/idempotency.py",
+            "src/app/risk_limits.py",
+            "src/app/postgres_store.py",
+            "src/app/redis_cache.py",
+        ]
+        for midx, rel in enumerate(modules):
+            lines = [
+                f"import os",
+                f"import pg8000" if "postgres" in rel else "import redis" if "redis" in rel else "import hashlib",
+                f"DATABASE_URL = os.environ.get('DATABASE_URL', 'postgresql://app:dev@postgres:5432/ledger')",
+                f"REDIS_URL = os.environ.get('REDIS_URL', 'redis://redis:6379/0')",
+            ]
+            for fn_i in range(22):
+                lines.append(f"def compute_{midx}_{fn_i}(tenant_id, amount_cents, nonce_{fn_i}):")
+                lines.append(f"    base_{midx}_{fn_i} = int(amount_cents) * ({midx + 2}) + ({fn_i + 7})")
+                lines.append(f"    sql_{midx}_{fn_i} = 'SELECT id, balance_cents FROM ledger_entries WHERE tenant_id = %s'")
+                lines.append(f"    tag_{midx}_{fn_i} = f'{{tenant_id}}:{midx}:{fn_i}:{{base_{midx}_{fn_i}}}:{{nonce_{fn_i}}}'")
+                lines.append(f"    if base_{midx}_{fn_i} < 0:")
+                lines.append(f"        raise ValueError(f'negative_amount_{midx}_{fn_i}: {{tag_{midx}_{fn_i}}}')")
+                lines.append(f"    return {{'tag': tag_{midx}_{fn_i}, 'total': base_{midx}_{fn_i}, 'q': sql_{midx}_{fn_i}}}")
+            _write_text(root / rel, "\n".join(lines) + "\n")
+
+        _write_text(
+            root / "Dockerfile",
+            "FROM python:3.12-slim\nWORKDIR /app\nCOPY src/ /app/src/\n",
+        )
+        _write_text(
+            root / "docker-compose.yml",
+            """services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ledger
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: dev
+  redis:
+    image: redis:7-alpine
+  app:
+    build: .
+    depends_on:
+      - postgres
+      - redis
+""",
+        )
+        _write_text(
+            root / "milestones/DAG.json",
+            json.dumps({
+                "milestones": [
+                    {"id": "M1", "depends_on": [], "checkpoint_dir": "checkpoints/m1"},
+                    {"id": "M2", "depends_on": ["M1"], "checkpoint_dir": "checkpoints/m2"},
+                    {"id": "M3", "depends_on": ["M2"], "checkpoint_dir": "checkpoints/m3"},
+                    {"id": "M4", "depends_on": ["M3"], "checkpoint_dir": "checkpoints/m4"},
+                ]
+            }),
+        )
+        for m in ("m1", "m2", "m3", "m4"):
+            (root / "checkpoints" / m).mkdir(parents=True, exist_ok=True)
+        trace_rows = [
+            {"timestamp": "2026-12-30T01:02:11Z", "wait_ms": 1420.5, "input_tokens": 8410, "output_tokens": 1920, "milestone_id": "M1"},
+            {"timestamp": "2026-12-30T01:09:44Z", "wait_ms": 2310.0, "input_tokens": 11200, "output_tokens": 2840, "milestone_id": "M2"},
+            {"timestamp": "2026-12-30T01:21:03Z", "wait_ms": 1875.2, "input_tokens": 13540, "output_tokens": 3110, "milestone_id": "M3"},
+            {"timestamp": "2026-12-30T01:36:52Z", "wait_ms": 2940.8, "input_tokens": 15890, "output_tokens": 3420, "milestone_id": "M4"},
+        ]
+        _write_text(root / "milestones/trace.jsonl", "\n".join(json.dumps(r) for r in trace_rows) + "\n")
+        trial_rows = [
+            {"turn": 1, "model": "claude-sonnet-4-5", "timestamp": "2026-12-30T01:02:11Z", "action": "inspect_schema", "input_tokens": 4200, "output_tokens": 510, "wait_ms": 1800},
+            {"turn": 2, "model": "claude-sonnet-4-5", "timestamp": "2026-12-30T01:06:30Z", "action": "patch_clearing", "input_tokens": 6800, "output_tokens": 1340, "wait_ms": 3400},
+            {"turn": 3, "model": "claude-sonnet-4-5", "timestamp": "2026-12-30T01:14:12Z", "action": "run_pg_reconcile", "input_tokens": 7100, "output_tokens": 980, "wait_ms": 2900},
+            {"turn": 4, "model": "claude-sonnet-4-5", "timestamp": "2026-12-30T01:22:05Z", "action": "verify_settlement", "input_tokens": 8200, "output_tokens": 1150, "wait_ms": 4100},
+        ]
+        _write_text(root / "audit/model_trial_log.jsonl", "\n".join(json.dumps(r) for r in trial_rows) + "\n")
+        _write_text(
+            root / "audit/model_trial_report.md",
+            "# Isolated Model Trial Report\n\n"
+            "Model: claude-sonnet-4-5 executed in a clean isolated workspace containing only instruction.md and starter src/ "
+            "(zero access to solution/, tests/, or checkpoints/). The agent connected to live Postgres 16 and Redis 7 over "
+            "the internal Compose network, fixed 3 of 4 clearing/reconciliation milestones in 20 minutes, and failed only on "
+            "edge-case replay idempotency under concurrent advisory locks.\n",
+        )
+
+    def test_heavy_b4_repo_passes_all_delivery_gates(self) -> None:
+        dg_cli = Path(__file__).resolve().parent / "delivery_gates.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_heavy_b4_repo(root)
+            proc = run_cli(dg_cli, [str(root), "--category", "B4"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["status"], "PASS")
+            self.assertEqual(res["min_critic_score"], 9.0)
+            self.assertGreaterEqual(res["starter_source"]["sloc"], 1200)
+            self.assertEqual(res["component_integration"]["status"], "PASS")
+            self.assertEqual(res["trial_trajectory"]["status"], "PASS")
+
+            # Also verify verify_milestones.py --require-real-telemetry passes
+            ms_proc = run_cli(VERIFY_MILESTONES, [str(root), "--require-all-milestones-traced", "--require-real-telemetry"])
+            self.assertEqual(ms_proc.returncode, 0, msg=ms_proc.stdout + ms_proc.stderr)
+
+    def test_toy_repo_scripted_trial_and_fake_compose_all_rejected(self) -> None:
+        dg_cli = Path(__file__).resolve().parent / "delivery_gates.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(root / "src/app/service.py", "def hello(x):\n    return x + 1\n")
+            _write_text(
+                root / "docker-compose.yml",
+                "# Reference only — not executed on the authoring host (no Docker).\nservices:\n  app:\n    build: .\n",
+            )
+            _write_text(
+                root / "milestones/DAG.json",
+                json.dumps({"milestones": [{"id": f"M{i}", "depends_on": [] if i == 1 else [f"M{i-1}"], "checkpoint_dir": f"checkpoints/m{i}"} for i in range(1, 5)]}),
+            )
+            for i in range(1, 5):
+                (root / "checkpoints" / f"m{i}").mkdir(parents=True, exist_ok=True)
+            # Zero tokens + uniform 600s synthetic intervals + unmetered note
+            fake_trace = [
+                {"timestamp": f"2026-12-29T14:{10*i:02d}:00Z", "wait_ms": 0, "input_tokens": 0, "output_tokens": 0, "milestone_id": f"M{i}", "note": "token counts not metered in authoring sandbox"}
+                for i in range(1, 5)
+            ]
+            _write_text(root / "milestones/trace.jsonl", "\n".join(json.dumps(r) for r in fake_trace) + "\n")
+            _write_text(
+                root / "verification/model_trial_report.md",
+                "# Model trial\nThe attempt was a scripted partial fix that masked fields.\n" + ("x" * 280),
+            )
+            proc = run_cli(dg_cli, [str(root), "--category", "B4"])
+            self.assertNotEqual(proc.returncode, 0)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["starter_source"]["status"], "FAIL")
+            self.assertEqual(res["component_integration"]["status"], "FAIL")
+            self.assertEqual(res["trial_trajectory"]["status"], "FAIL")
+
+            ms_proc = run_cli(VERIFY_MILESTONES, [str(root), "--require-all-milestones-traced", "--require-real-telemetry"])
+            self.assertNotEqual(ms_proc.returncode, 0)
+            ms_res = json.loads(ms_proc.stdout)
+            self.assertEqual(ms_res["status"], "FAIL")
+            joined = " ".join(ms_res["errors"]).lower()
+            self.assertIn("real telemetry required", joined)
+            self.assertIn("uniform", joined)
 
 
 if __name__ == "__main__":

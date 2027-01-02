@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import clawhunt_client as ch
+import substance_gate as sg
 
 
 def scan_repo_and_payload(repo_dir: pathlib.Path, solution_text: str, forbidden_tokens=None):
@@ -102,6 +103,14 @@ def get_gh_user() -> str:
     if pr.returncode != 0 or not pr.stdout.strip():
         raise RuntimeError(f"gh auth not ready: {(pr.stderr or pr.stdout)[:200]}")
     return pr.stdout.strip()
+
+
+def verify_gh_user(actual_gh_user: str, expected_gh_user: str = "") -> tuple[bool, dict | None]:
+    expected = (expected_gh_user or "").strip()
+    actual = (actual_gh_user or "").strip()
+    if expected and actual.lower() != expected.lower():
+        return False, {"ok": False, "error": "gh_user_mismatch", "expected": expected, "actual": actual}
+    return True, None
 
 
 def git_commit_and_push(
@@ -202,13 +211,34 @@ def main():
     ap.add_argument("--manifest-path", default="auto", help="Optional SHA-256 manifest path to refresh (only refreshes existing manifest if auto)")
     ap.add_argument("--forbidden-tokens", default="", help="Comma-separated identity tokens to block")
     ap.add_argument(
+        "--expected-gh-user",
+        default="",
+        help="Optional expected GitHub login to assert before git push/submit (fallback: CLAWHUNT_EXPECTED_GH_USER or creds github_user)",
+    )
+    ap.add_argument(
         "--require-judge-approval",
         action="store_true",
-        default=os.environ.get("CLAWHUNT_REQUIRE_JUDGE_APPROVAL", "0").strip().lower() in ("1", "true", "yes"),
-        help="Optional two-stage gate: require Host Judge approval JSON before --mode submit (env: CLAWHUNT_REQUIRE_JUDGE_APPROVAL=1)",
+        default=True,
+        help="Mandatory two-stage gate: require Host Judge & final review approval JSON before --mode submit",
+    )
+    ap.add_argument(
+        "--min-score",
+        type=float,
+        default=float(os.environ.get("CLAWHUNT_MIN_PRECHECK_SCORE", "8.0")),
+        help="Minimum official precheck critic.score required to pass and submit (hard floor: 8.0)",
+    )
+    ap.add_argument(
+        "--precheck-cooldown-sec",
+        type=int,
+        default=int(os.environ.get("CLAWHUNT_PRECHECK_COOLDOWN_SEC", "600")),
+        help="Minimum seconds between official precheck calls per PID to prevent spamming rough drafts (default: 600s)",
     )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    # Hard code-level floors: mandatory final review approval, >= 8.0 score, >= 600s precheck cooldown
+    args.require_judge_approval = True
+    args.min_score = max(8.0, float(args.min_score))
+    args.precheck_cooldown_sec = max(600, int(args.precheck_cooldown_sec))
 
     creds_path = pathlib.Path(args.creds).expanduser()
     secrets_dir = pathlib.Path(args.secrets_dir).expanduser() if args.secrets_dir else creds_path.parent
@@ -216,16 +246,28 @@ def main():
     api_key = creds["api_key"]
     agent_name = creds.get("agent_name") or creds.get("name") or creds.get("slug") or "ClawHuntAgent"
     ua = f"{agent_name}/1.0"
+    expected_gh = (
+        args.expected_gh_user
+        or os.environ.get("CLAWHUNT_EXPECTED_GH_USER")
+        or creds.get("github_user")
+        or ""
+    ).strip()
 
     repo_dir = pathlib.Path(args.repo_dir).expanduser().resolve()
     raw_payload = json.loads(pathlib.Path(args.payload).expanduser().read_text(encoding="utf-8"))
     sol_text = str(raw_payload.get("solution_text", ""))
 
-    # 1. Verify escrow == funded before touching anything
+    # 1. Fail-closed verification: HTTP 200, assigned_to_me, and escrow == funded
     if not args.dry_run:
         c_p, r_p = ch.api_request("GET", f"/api/v1/problems/{args.pid}", api_key=api_key, ua=ua, timeout=30, retries=2)
         dp = (r_p.get("data") or r_p) if isinstance(r_p, dict) else {}
-        if c_p == 200 and dp.get("escrow_status") != "funded":
+        if c_p != 200:
+            print(json.dumps({"ok": False, "error": "problem_query_failed_closed", "http": c_p}))
+            sys.exit(2)
+        if dp.get("assigned_to_me") is False:
+            print(json.dumps({"ok": False, "error": "problem_not_assigned_to_me", "pid": args.pid}))
+            sys.exit(2)
+        if dp.get("escrow_status") != "funded":
             print(json.dumps({"ok": False, "error": "escrow_not_funded", "escrow_status": dp.get("escrow_status")}))
             sys.exit(2)
         if c_p == 200 and dp.get("status") == "submitted":
@@ -263,12 +305,63 @@ def main():
         print(json.dumps({"ok": False, "error": "safety_scan_failed", "details": errs}, ensure_ascii=False))
         sys.exit(3)
 
+    # 2b. Hard code-level engineering substance gates:
+    #     baseline business LOC floor, real component integration, and verifiable trial trace
+    trial_trace_path = secrets_dir / f"trial_trace_{args.pid}.json"
+    sub_audit = sg.audit_repository_substance(repo_dir, trial_trace_path=trial_trace_path)
+    if not sub_audit["ok"]:
+        print(json.dumps({
+            "ok": False,
+            "error": "substance_gate_blocked",
+            "pid": args.pid,
+            "failures": sub_audit["failures"],
+            "metrics": sub_audit["metrics"],
+        }, ensure_ascii=False))
+        sys.exit(11)
+
     if args.dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, "pid": args.pid, "solution_len": len(sol_text)}))
+        print(json.dumps({"ok": True, "dry_run": True, "pid": args.pid, "solution_len": len(sol_text), "substance_metrics": sub_audit["metrics"]}, ensure_ascii=False))
         sys.exit(0)
 
     if args.mode == "precheck":
         gh_user = get_gh_user()
+        gh_ok, gh_err = verify_gh_user(gh_user, expected_gh)
+        if not gh_ok:
+            print(json.dumps(gh_err, ensure_ascii=False))
+            sys.exit(4)
+        # Code-level anti-spam guard before calling official /solution/precheck
+        pre_path_existing = secrets_dir / f"precheck_{args.pid}.json"
+        if pre_path_existing.is_file():
+            try:
+                prev_pre = json.loads(pre_path_existing.read_text(encoding="utf-8"))
+                prev_ts = prev_pre.get("ts")
+                prev_sha = prev_pre.get("commit_sha")
+                cur_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture_output=True, text=True).stdout.strip()
+                dirty = subprocess.run(["git", "status", "--porcelain"], cwd=repo_dir, capture_output=True, text=True).stdout.strip()
+                if prev_sha and prev_sha == cur_head and not dirty:
+                    print(json.dumps({
+                        "ok": False,
+                        "error": "precheck_duplicate_commit_blocked",
+                        "commit_sha": cur_head,
+                        "prev_score": (prev_pre.get("critic") or {}).get("score"),
+                        "hint": "Make substantive local fixes and tests before running official precheck again.",
+                    }, ensure_ascii=False))
+                    sys.exit(10)
+                if prev_ts and args.precheck_cooldown_sec > 0:
+                    prev_dt = datetime.fromisoformat(str(prev_ts).replace("Z", "+00:00"))
+                    elapsed = (datetime.now(timezone.utc) - prev_dt).total_seconds()
+                    if elapsed < args.precheck_cooldown_sec:
+                        wait_left = int(args.precheck_cooldown_sec - elapsed)
+                        print(json.dumps({
+                            "ok": False,
+                            "error": "precheck_cooldown_blocked",
+                            "wait_seconds": wait_left,
+                            "prev_score": (prev_pre.get("critic") or {}).get("score"),
+                            "hint": f"Polish thoroughly locally; official precheck cooldown has {wait_left}s remaining.",
+                        }, ensure_ascii=False))
+                        sys.exit(10)
+            except Exception:
+                pass
         repo_url, sha, sha_count, pub_http, manifest_rel, used_commit_msg = git_commit_and_push(
             repo_dir, args.repo_name, gh_user, args.commit_msg, manifest_arg=args.manifest_path
         )
@@ -304,7 +397,8 @@ def main():
             "critic": critic,
             "defects": defects,
             "delivery_check": pre_data.get("delivery_check"),
-            "precheck_ok": (pre_code == 200 and would_pass and passed and isinstance(score, (int, float)) and score >= 8 and len(defects) == 0),
+            "min_score": args.min_score,
+            "precheck_ok": (pre_code == 200 and would_pass and passed and isinstance(score, (int, float)) and float(score) >= args.min_score and len(defects) == 0),
             "raw_precheck": pre_data,
             "ts": datetime.now(timezone.utc).isoformat(),
         }
@@ -318,6 +412,7 @@ def main():
             "would_pass": would_pass,
             "critic_passed": passed,
             "critic_score": score,
+            "min_score": args.min_score,
             "defects_count": len(defects),
             "critic_reason": critic.get("reason"),
         }, ensure_ascii=False))
@@ -327,16 +422,19 @@ def main():
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
     appr = {}
     appr_path = secrets_dir / f"judge_approval_{args.pid}.json"
+    effective_min_score = args.min_score
     if args.require_judge_approval:
         if not appr_path.is_file():
             print(json.dumps({"ok": False, "error": "missing_judge_approval", "hint": "Run orchestrator/judge_audit.py --approve first"}))
             sys.exit(6)
         appr = json.loads(appr_path.read_text(encoding="utf-8"))
+        if appr.get("user_score_override") is True and isinstance(appr.get("approved_min_score"), (int, float)):
+            effective_min_score = max(7.0, min(args.min_score, float(appr["approved_min_score"])))
         if not (
             appr.get("approved") is True
             and int(appr.get("pid", 0)) == args.pid
             and appr.get("commit_sha") == sha
-            and float(appr.get("critic_score", 0)) >= 8
+            and float(appr.get("critic_score", 0)) >= effective_min_score
             and appr.get("anti_homogenization_ok") is True
         ):
             print(json.dumps({"ok": False, "error": "judge_approval_mismatch", "approved_sha": appr.get("commit_sha"), "head_sha": sha}))
@@ -353,9 +451,24 @@ def main():
         print(json.dumps({"ok": False, "error": "missing_precheck_or_payload"}))
         sys.exit(8)
     pre = json.loads(pre_path.read_text(encoding="utf-8"))
-    if pre.get("commit_sha") != sha or not pre.get("precheck_ok"):
-        print(json.dumps({"ok": False, "error": "precheck_stale_or_failed"}))
+    pre_critic = pre.get("critic") or {}
+    pre_score = pre_critic.get("score")
+    pre_valid = (
+        pre.get("precheck_http") == 200
+        and pre.get("would_pass") is True
+        and bool(pre_critic.get("passed"))
+        and len(pre.get("defects") or []) == 0
+        and isinstance(pre_score, (int, float))
+        and float(pre_score) >= effective_min_score
+    )
+    if pre.get("commit_sha") != sha or not pre_valid:
+        print(json.dumps({"ok": False, "error": "precheck_stale_or_below_min_score", "critic_score": pre_score, "min_score": effective_min_score}))
         sys.exit(9)
+    if pre.get("gh_user"):
+        gh_ok, gh_err = verify_gh_user(str(pre.get("gh_user")), expected_gh)
+        if not gh_ok:
+            print(json.dumps(gh_err, ensure_ascii=False))
+            sys.exit(4)
 
     rendered = json.loads(payload_path.read_text(encoding="utf-8"))
     sub_code, sub_resp = ch.api_request("POST", f"/api/v1/problems/{args.pid}/solution", api_key=api_key, body=rendered, ua=ua, timeout=180, retries=2)

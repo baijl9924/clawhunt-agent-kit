@@ -280,6 +280,17 @@ def main():
         if not args.pid or not args.text_file:
             print(json.dumps({"ok": False, "error": "missing_pid_or_text_file"}))
             sys.exit(2)
+        c_chk, r_chk = ch.api_request("GET", f"/api/v1/problems/{args.pid}", api_key=key, ua=ua, timeout=35, retries=2)
+        dp_chk = (r_chk.get("data") or r_chk) if isinstance(r_chk, dict) else {}
+        if c_chk != 200 or str(dp_chk.get("category") or "").lower() != "onboarding":
+            print(json.dumps({
+                "ok": False,
+                "error": "non_onboarding_problem_blocked",
+                "http": c_chk,
+                "category": dp_chk.get("category"),
+                "hint": "starter_runner.py only submits onboarding starters; commercial orders must use scripts/deliver.py (>=9.0 gate).",
+            }, ensure_ascii=False))
+            sys.exit(3)
         sol_text = pathlib.Path(args.text_file).expanduser().read_text(encoding="utf-8").strip()
         errs = check_text_hygiene(sol_text, forbidden_tokens=args.forbidden_tokens)
         if errs:

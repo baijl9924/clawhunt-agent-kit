@@ -71,7 +71,7 @@ DEFAULT_POLICY = {
     "primary_port_max": 20079,
     "backup_port_min": 21001,
     "backup_port_max": 21030,
-    "active_groups": ["Code Squad", "General Fleet"],
+    "active_groups": ["Code Squad", "General Fleet", "Workspace"],
     "dead_groups": ["Retired"],
     "port_cooldown_min": 180,
     "account_cooldown_min": 30,
@@ -85,7 +85,7 @@ DEFAULT_POLICY = {
 
 ENC_TYPES = {"vless", "vmess", "trojan", "hysteria2", "hysteria", "ss", "anytls", "mieru", "tuic"}
 SCRUB_RE = re.compile(
-    r"(https?://[^\s\"']+/(?:feed|subforwow|s)/[^\s\"']+|://[^@\s]+@|(?:password|uuid|secret|token|cookie)[:=]\s*[^\s,\"']+)",
+    r"(https?://[^\s\"']+/(?:feed|sub[a-z0-9_-]*|s)/[^\s\"']+|://[^@\s]+@|(?:password|uuid|secret|token|cookie)[:=]\s*[^\s,\"']+)",
     re.I,
 )
 
@@ -212,7 +212,7 @@ def botark_snapshot(active_groups: list[str], timeout: int = 35) -> dict:
                     if isinstance(cfg, dict):
                         p = int(cfg.get("port") or 0)
                         host = cfg.get("host") or ""
-                        if p > 0 and (host == "proxy-hub" or not host):
+                        if p > 0 and (host in ("proxy-hub", "clawhunt-proxy-hub") or not host):
                             return aid, p
                 except Exception:
                     pass
@@ -281,7 +281,7 @@ def botark_snapshot(active_groups: list[str], timeout: int = 35) -> dict:
     try {{
       const gp = await window.electron.muse.getProxy(aid);
       const p = Number(gp?.port || 0);
-      if (p > 0 && (gp?.host === 'proxy-hub' || !gp?.host)) {{
+      if (p > 0 && (gp?.host === 'proxy-hub' || gp?.host === 'clawhunt-proxy-hub' || !gp?.host)) {{
         actualPortByAid[aid] = p;
         if (!actualOwnerByPort[p]) actualOwnerByPort[p] = aid;
       }}
@@ -353,11 +353,12 @@ def botark_swap_account_proxy(aid: str, new_port: int, old_port: int | None, don
         if not isinstance(res, dict) or not res.get("ok"):
             return {"ok": False, "error": res}
         saved_port = res.get("savedPort")
-    # Wake account cleanly via muse-ctl
-    p = subprocess.run(["muse-ctl", "wake", aid, "--wait-ms", "15000"], capture_output=True, text=True, timeout=30)
+    # Wake account cleanly via worker_transport (19480 Control API)
     wake_status = None
     try:
-        wake_status = json.loads(p.stdout).get("status")
+        wres = muse_rpc.wake(aid, wait_ms=15000)
+        if isinstance(wres, dict):
+            wake_status = wres.get("status")
     except Exception:
         pass
     return {"ok": True, "savedPort": saved_port, "wakeStatus": wake_status}
@@ -1525,6 +1526,16 @@ def cmd_refresh_backup(args):
         log_line("WARN no clean unique-IP replacements found; keeping existing config untouched.")
         return
 
+    orig_cfg_txt = CONFIG_PATH.read_text(encoding="utf-8") if CONFIG_PATH.is_file() else ""
+    outside_cfg = re.sub(
+        re.escape(BEGIN_PROXIES) + r".*?" + re.escape(END_PROXIES),
+        "",
+        orig_cfg_txt,
+        count=1,
+        flags=re.S,
+    )
+    existing_outside_names = set(re.findall(r'^\s*-\s*name:\s*["\']?([^"\'\n]+)["\']?', outside_cfg, re.M))
+
     replaced_ports = []
     for port in sorted(assignments.keys()):
         cand = assignments[port]
@@ -1533,6 +1544,11 @@ def cmd_refresh_backup(args):
         tier = "premium" if prio == 1 else "standard"
         prefix = f"[优选备用-{idx:02d}]" if prio == 1 else f"[备用-{idx:02d}]"
         new_name = f"{prefix} {cand['orig_name']}"
+        if new_name in existing_outside_names:
+            new_name = f"{prefix} {cand['orig_name']} [G]"
+        while new_name in existing_outside_names:
+            new_name = f"{new_name}_"
+        existing_outside_names.add(new_name)
         slots[str(port)] = {
             "yaml_lines": format_proxy_block(cand["raw_lines"], new_name),
             "meta": {
@@ -1562,7 +1578,8 @@ def cmd_refresh_backup(args):
             capture_output=True, text=True, timeout=30,
         )
         if val.returncode != 0:
-            log_line(f"ERROR mihomo -t validation failed; aborting without touching config.yaml: {val.stderr[:200]}")
+            err_msg = (val.stderr or val.stdout or "").strip()
+            log_line(f"ERROR mihomo -t validation failed; aborting without touching config.yaml: {err_msg[:300]}")
             return
     finally:
         shutil.rmtree(td, ignore_errors=True)

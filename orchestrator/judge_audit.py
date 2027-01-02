@@ -31,11 +31,14 @@ from datetime import datetime, timezone
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 HARBOR_KIT = SCRIPT_DIR.parent / "harbor_kit"
+AGENT_CLI = SCRIPT_DIR.parent / "agent-cli"
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(HARBOR_KIT))
+sys.path.insert(0, str(AGENT_CLI))
 import common  # noqa: E402
 import hub_tasks  # noqa: E402
 import rubric_engine as harbor_rubric  # noqa: E402
+import substance_gate as sg  # noqa: E402
 import worker_transport as wt  # noqa: E402
 
 KNOWN_COPYLEFT_PYPI = {
@@ -165,9 +168,20 @@ def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = 
             target_image = img_tag
 
         if target_image:
+            auto_cmd = verify_cmd
+            if not auto_cmd:
+                if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or list(repo_dir.glob("**/test_*.py")):
+                    auto_cmd = "if command -v pytest >/dev/null 2>&1; then pytest -q; elif command -v python3 >/dev/null 2>&1; then python3 -m unittest discover; fi"
+                elif (repo_dir / "package.json").is_file():
+                    auto_cmd = "if [ -f package.json ] && command -v npm >/dev/null 2>&1; then npm test --if-present; fi"
+                elif (repo_dir / "go.mod").is_file():
+                    auto_cmd = "if command -v go >/dev/null 2>&1; then go test ./...; fi"
+                elif (repo_dir / "Cargo.toml").is_file():
+                    auto_cmd = "if command -v cargo >/dev/null 2>&1; then cargo test; fi"
+            result["verify_cmd"] = auto_cmd or None
             inner = (
-                f"rm -rf /tmp/audit_work && mkdir -p /tmp/audit_work && cp -a /audit_repo/. /tmp/audit_work/ && cd /tmp/audit_work && {verify_cmd}"
-                if verify_cmd else "true"
+                f"rm -rf /tmp/audit_work && mkdir -p /tmp/audit_work && cp -a /audit_repo/. /tmp/audit_work/ && cd /tmp/audit_work && {auto_cmd}"
+                if auto_cmd else "true"
             )
             cmd = [
                 "docker", "run", "--rm", "--network=none", "--cap-drop=ALL",
@@ -202,10 +216,16 @@ def audit_cloned_repo(
     preferred_manifest: str = "",
     run_docker: bool = True,
     verify_cmd: str = "",
+    trial_trace_path: pathlib.Path | None = None,
 ) -> dict:
     """Run layout-agnostic objective checks on a checked-out repository."""
     failures = []
     warnings = []
+
+    # 0. Hard Engineering Substance Gates (business LOC floor, real integration, verifiable trial trace)
+    substance_res = sg.audit_repository_substance(repo_dir, trial_trace_path=trial_trace_path)
+    if not substance_res["ok"]:
+        failures.extend(f"substance_gate: {e}" for e in substance_res["failures"])
 
     # 1. Opportunistic SHA-256 manifest verification (only if a manifest is present)
     manifest_rel = detect_manifest(repo_dir, preferred_manifest)
@@ -365,6 +385,7 @@ def audit_cloned_repo(
         "sim_code": sim_code,
         "code_bundle": code_bundle,
         "docker_result": docker_result,
+        "substance_metrics": substance_res["metrics"],
     }
 
 
@@ -372,7 +393,8 @@ def main():
     ap = argparse.ArgumentParser(description="Layout-agnostic Host Judge objective auditor for ClawHunt deliveries")
     ap.add_argument("account_id", help="Worker accountId / slug (e.g. agent-01)")
     ap.add_argument("--pid", type=int, required=True)
-    ap.add_argument("--min-score", type=float, default=8.0, help="Minimum platform critic.score (default: 8.0)")
+    ap.add_argument("--min-score", type=float, default=8.0, help="Minimum platform critic.score (hard floor: 8.0)")
+    ap.add_argument("--allow-user-score-override", type=float, default=None, help="Explicit user-authorized single-order score floor override (must be >= 7.0, requires would_pass=True & defects=[])")
     ap.add_argument("--docker-policy", choices=["always", "sample", "skip"], default="always")
     ap.add_argument("--docker-sample-rate", type=float, default=0.5)
     ap.add_argument("--verify-cmd", default="", help="Optional shell command to run inside the built --network=none container")
@@ -382,7 +404,12 @@ def main():
     ap.add_argument("--local-repo", default="", help="Optional local repository path (offline mode)")
     ap.add_argument("--local-precheck", default="", help="Optional local precheck JSON path")
     ap.add_argument("--local-payload", default="", help="Optional local delivery payload JSON path")
+    ap.add_argument("--local-trial-trace", default="", help="Optional local trial_trace JSON path (offline mode)")
     args = ap.parse_args()
+    if args.allow_user_score_override is not None:
+        args.min_score = max(7.0, float(args.allow_user_score_override))
+    else:
+        args.min_score = max(8.0, float(args.min_score))
 
     if args.local_precheck:
         pre = json.loads(pathlib.Path(args.local_precheck).read_text(encoding="utf-8"))
@@ -458,6 +485,14 @@ def main():
                     repo_ready = True
 
         if repo_ready:
+            trace_file = None
+            if args.local_trial_trace:
+                trace_file = pathlib.Path(args.local_trial_trace)
+            elif not args.local_repo:
+                r_tr = wt.fs_read_bytes(args.account_id, f".secrets/trial_trace_{args.pid}.json", timeout=20)
+                if r_tr.get("ok"):
+                    trace_file = td / f"trial_trace_{args.pid}.json"
+                    trace_file.write_bytes(r_tr["raw_bytes"])
             audit_res = audit_cloned_repo(
                 repo_dir=repo_dir,
                 report_file=report_file,
@@ -467,6 +502,7 @@ def main():
                 preferred_manifest=str(pre.get("manifest_path") or ""),
                 run_docker=run_docker,
                 verify_cmd=args.verify_cmd,
+                trial_trace_path=trace_file,
             )
             failures.extend(audit_res["failures"])
             warnings.extend(audit_res["warnings"])
@@ -487,6 +523,8 @@ def main():
                 "commit_sha": commit_sha,
                 "critic_score": critic_score,
                 "judge_score": computed_score,
+                "approved_min_score": args.min_score,
+                "user_score_override": args.allow_user_score_override is not None,
                 "anti_homogenization_ok": True,
                 "report_sim": audit_res["sim_report"].get("maxCrossAccountSimilarity"),
                 "code_sim": audit_res["sim_code"].get("maxCrossAccountSimilarity"),
@@ -526,6 +564,7 @@ def main():
             "docker_policy": args.docker_policy,
             "docker_ok": audit_res["docker_result"].get("ok"),
             "docker_result": audit_res["docker_result"],
+            "substance_metrics": audit_res.get("substance_metrics", {}),
             "approved_written": approved_written,
             "warnings": warnings,
             "failures": failures,

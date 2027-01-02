@@ -3,6 +3,7 @@
 import argparse
 import json
 import pathlib
+import shlex
 import subprocess
 import sys
 import time
@@ -49,15 +50,28 @@ def main():
     ap.add_argument("--docker-policy", choices=["always", "sample", "skip"], default="always")
     ap.add_argument("--max-judge", type=int, default=6)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--quiet-idle", action="store_true", help="Exit silently when no active non-submitted orders exist")
     args = ap.parse_args()
 
     board_path = common.resolve_project_path(args.board)
+    if not board_path.is_file():
+        if not args.quiet_idle:
+            print(f"=== SWEEP IDLE (board not found: {board_path}) ===")
+        return
     board = json.loads(board_path.read_text(encoding="utf-8"))
     orders = board.get("orders", [])
+    active_orders = [
+        o for o in orders
+        if isinstance(o, dict) and str(o.get("status") or "").lower() not in ("submitted", "accepted", "completed", "cancelled", "refunded")
+    ]
+    if not active_orders:
+        if not args.quiet_idle:
+            print(f"=== SWEEP IDLE ({len(orders)} total orders, 0 active) ===")
+        return
     by_slug = {o["slug"]: o for o in orders}
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        probes = list(ex.map(probe_order, orders))
+        probes = list(ex.map(probe_order, active_orders))
 
     submitted, newly_approved, judge_failed, precheck_failed, building, already_approved = [], [], [], [], [], []
     judged_this_run = 0
@@ -130,11 +144,13 @@ def main():
             o["repo_url"] = jres.get("repo_url")
             changed = True
 
+            gh_user = str(o.get("github_user") or "").strip()
+            gh_flag = f" --expected-gh-user {shlex.quote(gh_user)}" if gh_user else ""
             sub_prompt = (
                 f"Host Judge audit passed for order #{pid} (commit `{o['approved_sha']}`). "
                 f"Approval saved to `.secrets/judge_approval_{pid}.json`.\n"
                 f"Submit with: `python3 scripts/deliver.py --creds .secrets/clawhunt.json --pid {pid} "
-                f"--repo-dir work/{o['dir_name']} --repo-name {o['repo_name']} --payload work/payload_{pid}.json --mode submit`"
+                f"--repo-dir work/{o['dir_name']} --repo-name {o['repo_name']} --payload work/payload_{pid}.json{gh_flag} --mode submit`"
             )
             send_res = wt.send_message(aid, sub_prompt, new_session=True)
             newly_approved.append((o["slug"], o.get("agent"), pid, o.get("price_usd", 0), jres.get("judge_score"), bool(send_res.get("ok"))))

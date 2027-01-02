@@ -19,10 +19,16 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 from typing import Any
+
+FAKE_TELEMETRY_NOTE_RE = re.compile(
+    r"(?:not\s+metered|simulated|placeholder|synthetic\s+trace|dummy\s+token|fake\s+token|mock\s+trial|fabricated)",
+    re.I,
+)
 
 REQUIRED_TRACE_FIELDS: tuple[str, ...] = (
     "timestamp",
@@ -301,6 +307,7 @@ def validate_trace_jsonl(
     trace_path: Path,
     valid_milestone_ids: set[str],
     require_all_milestones: bool = False,
+    require_real_telemetry: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -309,6 +316,9 @@ def validate_trace_jsonl(
     total_input_tokens = 0
     total_output_tokens = 0
     per_milestone_counts: dict[str, int] = {}
+    per_milestone_tokens: dict[str, int] = {}
+    ts_epochs: list[float] = []
+    zero_token_events = 0
     prev_ts: float | None = None
 
     if not trace_path.is_file():
@@ -356,6 +366,7 @@ def validate_trace_jsonl(
             warnings.append(f"trace.jsonl line {lineno}: timestamp decreased relative to previous event")
         if ts_epoch is not None:
             prev_ts = ts_epoch
+            ts_epochs.append(ts_epoch)
 
         wait_ms = obj["wait_ms"]
         if not _is_real_number(wait_ms) or float(wait_ms) < 0:
@@ -375,6 +386,17 @@ def validate_trace_jsonl(
         else:
             total_output_tokens += out_tok
 
+        if _is_nonneg_int(in_tok) and _is_nonneg_int(out_tok) and (in_tok == 0 or out_tok == 0):
+            zero_token_events += 1
+
+        if require_real_telemetry:
+            note_blob = " ".join(str(v) for k, v in obj.items() if isinstance(v, str) and k != "timestamp")
+            m_fake = FAKE_TELEMETRY_NOTE_RE.search(note_blob)
+            if m_fake:
+                errors.append(
+                    f"trace.jsonl line {lineno}: contains fake/unmetered telemetry marker '{m_fake.group(0)}'"
+                )
+
         mid = obj["milestone_id"]
         if not isinstance(mid, str) or not mid.strip():
             errors.append(f"trace.jsonl line {lineno}: milestone_id must be a non-empty string")
@@ -386,9 +408,36 @@ def validate_trace_jsonl(
                 )
             else:
                 per_milestone_counts[mid] = per_milestone_counts.get(mid, 0) + 1
+                if _is_nonneg_int(in_tok) and _is_nonneg_int(out_tok):
+                    per_milestone_tokens[mid] = per_milestone_tokens.get(mid, 0) + in_tok + out_tok
 
     if total_events == 0:
         errors.append("trace.jsonl contains zero trace events")
+
+    if require_real_telemetry and total_events > 0:
+        if total_input_tokens <= 0 or total_output_tokens <= 0:
+            errors.append(
+                f"trace.jsonl real telemetry required: total_input_tokens={total_input_tokens}, "
+                f"total_output_tokens={total_output_tokens} (both must be > 0)"
+            )
+        if total_wait_ms <= 0:
+            errors.append("trace.jsonl real telemetry required: total_wait_ms must be > 0")
+        if zero_token_events > int(total_events * 0.25):
+            errors.append(
+                f"trace.jsonl real telemetry required: {zero_token_events}/{total_events} events have zero input/output tokens"
+            )
+        zero_ms = sorted(m for m in per_milestone_counts if per_milestone_tokens.get(m, 0) <= 0)
+        if zero_ms:
+            errors.append(
+                f"trace.jsonl real telemetry required: milestones have zero recorded tokens: {', '.join(zero_ms)}"
+            )
+        if len(ts_epochs) >= 4:
+            deltas = [round(ts_epochs[i + 1] - ts_epochs[i], 3) for i in range(len(ts_epochs) - 1)]
+            if deltas and min(deltas) >= 60.0 and (max(deltas) - min(deltas)) <= 0.001:
+                errors.append(
+                    f"trace.jsonl real telemetry required: synthetic uniform timestamp intervals detected "
+                    f"(all {len(deltas)} gaps == {deltas[0]}s)"
+                )
 
     covered = sorted(per_milestone_counts.keys())
     uncovered = sorted(valid_milestone_ids - set(covered))
@@ -424,6 +473,7 @@ def verify_milestones(
     replay_timeout: int = 120,
     require_replay_scripts: bool = False,
     require_all_milestones_traced: bool = False,
+    require_real_telemetry: bool = False,
     skip_trace: bool = False,
 ) -> dict[str, Any]:
     root_resolved = repo_root.resolve()
@@ -504,6 +554,7 @@ def verify_milestones(
             trace_path,
             valid_milestone_ids=set(milestones.keys()),
             require_all_milestones=require_all_milestones_traced,
+            require_real_telemetry=require_real_telemetry,
         )
         errors.extend(trace_result["errors"])
         warnings.extend(trace_result["warnings"])
@@ -568,6 +619,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fail if any DAG milestone is missing from trace.jsonl.",
     )
     parser.add_argument(
+        "--require-real-telemetry",
+        action="store_true",
+        help="Fail if trace.jsonl has zero tokens, zero wait_ms, uniform synthetic timestamps, or unmetered/mock notes.",
+    )
+    parser.add_argument(
         "--skip-trace",
         action="store_true",
         help="Skip trace.jsonl validation.",
@@ -596,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         replay_timeout=args.replay_timeout,
         require_replay_scripts=args.require_replay_scripts,
         require_all_milestones_traced=args.require_all_milestones_traced,
+        require_real_telemetry=args.require_real_telemetry,
         skip_trace=args.skip_trace,
     )
     payload = json.dumps(result, indent=2, sort_keys=True) + "\n"

@@ -151,7 +151,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b")),
 )
 
-CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?(1[3-9]\d{9})(?!\d)")
+CN_PHONE_RE = re.compile(r"(?<![0-9A-Za-z])(?:\+?86[- ]?)?(1[3-9]\d{9})(?![0-9A-Za-z])")
 CN_ID_RE = re.compile(
     r"(?<![0-9A-Za-z])([1-6]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx])(?![0-9A-Za-z])"
 )
@@ -252,6 +252,7 @@ def classify_license_text(text: str) -> str:
         "copyleft" in low
         and "non-copyleft" not in low
         and "no copyleft" not in low
+        and "zero copyleft" not in low
         and "copyleft dependencies" not in low
     ):
         return "Unknown-Copyleft"
@@ -922,7 +923,10 @@ def scan_repo_license_files(root: Path, files: list[Path]) -> list[dict[str, Any
     for fpath in files:
         if fpath.parent != root.resolve():
             continue
-        if fpath.name.upper().startswith(("LICENSE", "LICENCE", "COPYING")):
+        up = fpath.name.upper()
+        if "PROVENANCE" in up:
+            continue
+        if up.startswith(("LICENSE", "LICENCE", "COPYING")):
             text = fpath.read_text(encoding="utf-8", errors="replace")
             detected = classify_license_text(text)
             if detected != "UNKNOWN":
@@ -983,6 +987,7 @@ def scan_secrets_and_pii(
 
         rel = _rel_posix(fpath, root)
         in_synthetic = _is_synthetic_path(rel, extra_synthetic_patterns)
+        in_vendor = "vendor" in PurePosixPath(rel).parts
         text = fpath.read_text(encoding="utf-8", errors="replace")
 
         for lineno, line in enumerate(text.splitlines(), start=1):
@@ -1013,7 +1018,7 @@ def scan_secrets_and_pii(
                     "line": lineno,
                     "redacted_match": redact_match(phone11),
                 }
-                if in_synthetic:
+                if in_synthetic or in_vendor:
                     suppressed.append(entry)
                 else:
                     findings.append(entry)

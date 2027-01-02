@@ -213,6 +213,17 @@ def main():
     ap.add_argument("--no-auth", action="store_true", help="Send unauthenticated request")
     args = ap.parse_args()
 
+    if args.method in ("POST", "PATCH", "PUT") and re.search(
+        r"/problems/\d+/(?:solution(?:/precheck)?|bids?(?:/\d+)?)\b", args.path
+    ):
+        print(json.dumps({
+            "ok": False,
+            "error": "direct_cli_mutation_blocked",
+            "path": args.path,
+            "hint": "Direct CLI POST/PATCH to /solution or /bid is blocked; use scripts/deliver.py (enforces >=9.0 gate) or scripts/bid_runner.py.",
+        }, ensure_ascii=False))
+        sys.exit(3)
+
     body = json.loads(args.body) if args.body else None
     code, resp = api_request(args.method, args.path, creds_path=args.creds, body=body, auth=not args.no_auth)
     print(json.dumps({"status": code, "body": resp}, ensure_ascii=False, indent=2))

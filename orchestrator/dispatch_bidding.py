@@ -188,9 +188,11 @@ def main():
         f"Allocated zero-collision target problems (round {args.round_no}): {allocated_pids}.\n"
         f"- Task packet: `{rpath}`\n"
         f"{fetch_line}"
-        f"- Live platform bid criteria (optional): `python3 scripts/clawhunt_client.py GET /api/v1/bids/criteria --no-auth`\n"
-        f"- Save bid bundle JSON to `work/bid_drafts_r{args.round_no}.json` and submit with:\n"
+        f"- Live platform bid criteria (fetch once before drafting): `python3 scripts/clawhunt_client.py GET /api/v1/bids/criteria --no-auth`\n"
+        f"- Save polished bid bundle JSON to `work/bid_drafts_r{args.round_no}.json` and submit ONLY after thorough local review with:\n"
         f"  `python3 scripts/bid_runner.py --creds .secrets/clawhunt.json --bundle work/bid_drafts_r{args.round_no}.json --out work/bid_results_r{args.round_no}.json`\n"
+        f"Quality discipline: take your time reading every spec and acceptance criterion, and thoroughly polish each proposal locally BEFORE submitting to the platform API. "
+        f"Do NOT repeatedly probe platform scoring with rough drafts — aim to pass >= 0.90 on the first submission; if any bid scores below 0.90, resolve all reported gaps locally before using a PATCH.\n"
         f"Decide pricing, strategy, structure, and wording independently based on each problem's requirements. Keep API keys and tokens private."
     )
     subprocess.run([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-stagger", "--owner", aid, "--record"], capture_output=True, text=True)

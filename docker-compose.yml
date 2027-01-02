@@ -69,8 +69,10 @@ services:
     environment:
       HUB_URL: http://shared-hub:18790
       HUB_TOKEN: ${SHARED_TOKEN:-}
+      GH_CONFIG_DIR: /workspace/.secrets/gh
+      GIT_CONFIG_GLOBAL: /workspace/.secrets/gitconfig
     volumes:
-      - ./workspaces/agent-01:/workspace
+      - ./workspaces/${AGENT_ID:-agent-01}:/workspace
     networks:
       - clawhunt-net
 

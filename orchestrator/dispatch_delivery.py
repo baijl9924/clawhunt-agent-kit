@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import random
+import shlex
 import subprocess
 import sys
 import time
@@ -124,7 +125,7 @@ def main():
             print(f"CLAIM_REJECTED {slug} #{pid}: {(claim_p.stdout or claim_p.stderr)[:220]}", flush=True)
             continue
 
-        for fname in ("clawhunt_client.py", "deliver.py"):
+        for fname in ("clawhunt_client.py", "substance_gate.py", "record_trial.py", "deliver.py"):
             wt.fs_write_bytes(aid, f"scripts/{fname}", (common.AGENT_CLI_DIR / fname).read_bytes(), overwrite=True, create_parent=True, timeout=25)
 
         w = wt.fs_write_bytes(aid, f"work/order_{pid}_brief.json", (json.dumps(brief, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), overwrite=True, create_parent=True, timeout=25)
@@ -134,11 +135,19 @@ def main():
             continue
 
         subprocess.run([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-stagger", "--owner", aid, "--record"], capture_output=True, text=True)
+        gh_user = str(order.get("github_user") or "").strip()
+        gh_flag = f" --expected-gh-user {shlex.quote(gh_user)}" if gh_user else ""
         prompt = (
             f"Awarded order #{pid} brief is saved at `work/order_{pid}_brief.json`.\n"
             f"- Build directory: `work/{dir_name}` (target GitHub repo: `{repo_name}`)\n"
-            f"- Precheck command: `python3 scripts/deliver.py --creds .secrets/clawhunt.json --pid {pid} --repo-dir work/{dir_name} --repo-name {repo_name} --payload work/payload_{pid}.json --mode precheck`\n"
-            f"- Submit command: `python3 scripts/deliver.py --creds .secrets/clawhunt.json --pid {pid} --repo-dir work/{dir_name} --repo-name {repo_name} --payload work/payload_{pid}.json --mode submit`\n"
+            f"- Trial recorder: `python3 scripts/record_trial.py --creds .secrets/clawhunt.json --pid {pid} --repo-dir work/{dir_name} --stage <baseline_fail|integration|verify_pass> --cmd \"<real_cmd>\"`\n"
+            f"- Precheck command: `python3 scripts/deliver.py --creds .secrets/clawhunt.json --pid {pid} --repo-dir work/{dir_name} --repo-name {repo_name} --payload work/payload_{pid}.json{gh_flag} --mode precheck`\n"
+            f"- Submit command: `python3 scripts/deliver.py --creds .secrets/clawhunt.json --pid {pid} --repo-dir work/{dir_name} --repo-name {repo_name} --payload work/payload_{pid}.json{gh_flag} --mode submit`\n"
+            f"Hard code-level gates enforced by `deliver.py` and `judge_audit.py` (non-bypassable):\n"
+            f"1. Baseline Business Source Floor: >= 6 real business modules and >= 800 net effective business LOC (excluding comments, blanks, docs, tests, and duplicate solution copies), zero NotImplementedError/TODO stubs.\n"
+            f"2. Real Component Integration: >= 4 cross-module internal wiring edges across >= 3 business modules, real runtime component integration (DB/storage, HTTP/RPC, state/UI, or process pipeline), and >= 80 effective test/verifier LOC with >= 5 real assertions (mock-only fake verifiers are blocked).\n"
+            f"3. Verifiable Trial Trajectory: record >= 3 real execution steps via `scripts/record_trial.py`, including at least one `baseline_fail` (`--expect-fail`, proving verifier fails rc!=0 on unpatched baseline) and a final `verify_pass` (`rc==0`) matching the exact final source tree SHA-256.\n"
+            f"4. Official Precheck Floor: polish thoroughly locally BEFORE running `--mode precheck` (600s cooldown enforced); `--mode submit` is blocked until official `critic.score >= 8.0` with zero defects.\n"
             f"Design the architecture, repository layout, tests, documentation, and git commits freely in your own engineering style according to the problem specification. "
             f"Verify escrow is funded and avoid leaking API keys, credentials, or copyleft dependencies."
         )
