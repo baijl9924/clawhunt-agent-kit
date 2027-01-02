@@ -356,8 +356,20 @@ def _select_built_app_service(services: dict[str, dict]) -> tuple[str | None, li
     return pool[0], built_services
 
 
+OUTER_DOCKER_CMD_RE = re.compile(r"\bdocker(?:\s+compose|-compose)?\b", re.I)
+VERIFY_SCRIPT_CANDIDATES = (
+    "verification/run_all.sh",
+    "scripts/verify_all.sh",
+    "scripts/verify.sh",
+    "audit/verify_all.sh",
+    "verifier/test.sh",
+    "verifier/verify.sh",
+    "verify_all.sh",
+)
+
+
 def _detect_auto_verify_cmd(repo_dir: pathlib.Path) -> str:
-    """Detect in-container test command across polyglot stacks; fail closed (exit 127) if runner missing."""
+    """Detect in-container verify script or polyglot test command; fail closed (exit 127) if runner missing."""
     skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", ".build", "bin", "obj", "dist", "build"}
 
     def _has_glob(pattern: str) -> bool:
@@ -365,6 +377,17 @@ def _detect_auto_verify_cmd(repo_dir: pathlib.Path) -> str:
             if fp.is_file() and not any(p in skip_dirs for p in fp.relative_to(repo_dir).parts[:-1]):
                 return True
         return False
+
+    for cand in VERIFY_SCRIPT_CANDIDATES:
+        fp = repo_dir / cand
+        if not fp.is_file():
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        non_comment = "\n".join(ln for ln in txt.splitlines() if not ln.lstrip().startswith("#"))
+        if OUTER_DOCKER_CMD_RE.search(non_comment):
+            continue
+        q_cand = shlex.quote(cand)
+        return f"if command -v bash >/dev/null 2>&1; then bash {q_cand}; else sh {q_cand}; fi"
 
     if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or _has_glob("test_*.py") or _has_glob("*_test.py"):
         return (
@@ -382,6 +405,10 @@ def _detect_auto_verify_cmd(repo_dir: pathlib.Path) -> str:
         return 'if command -v swift >/dev/null 2>&1; then swift test; else echo "missing swift runner" >&2; exit 127; fi'
     if (repo_dir / "package.json").is_file():
         return 'if command -v npm >/dev/null 2>&1; then npm test; else echo "missing npm runner" >&2; exit 127; fi'
+    if (repo_dir / "workspace" / "package.json").is_file():
+        return 'if command -v npm >/dev/null 2>&1; then (cd workspace && npm test); else echo "missing npm runner" >&2; exit 127; fi'
+    if _has_glob("*.test.js") or _has_glob("*.test.mjs"):
+        return 'if command -v node >/dev/null 2>&1; then node --test; else echo "missing node runner" >&2; exit 127; fi'
     return ""
 
 
