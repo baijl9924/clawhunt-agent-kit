@@ -27,19 +27,31 @@ DISPATCH_NOTICE = (
 )
 
 
-def load_roster(board_path: pathlib.Path, exclude_slugs=None, only_slugs=None):
+def load_roster(board_path: pathlib.Path, fleet_path: pathlib.Path | None = None, exclude_slugs=None, only_slugs=None):
     ex, only = set(exclude_slugs or []), set(only_slugs or [])
-    items = json.loads(board_path.read_text(encoding="utf-8")).get("orders") or [] if board_path.is_file() else []
-    if not items:
-        items = common.load_fleet_doc().get("agents") or []
+    items = common.load_fleet_doc(fleet_path).get("agents") or []
+    if not items and board_path.is_file():
+        try:
+            items = json.loads(board_path.read_text(encoding="utf-8")).get("orders") or []
+        except Exception:
+            items = []
     out = []
+    seen_aids = set()
     for o in items:
-        slug = o.get("slug") or o.get("accountId")
-        if not slug or slug in ex or (only and slug not in only):
+        if not isinstance(o, dict):
             continue
+        slug = str(o.get("slug") or o.get("accountId") or "").strip()
+        aid = str(o.get("accountId") or slug).strip()
+        if not slug or not aid or aid in seen_aids:
+            continue
+        if slug in ex or aid in ex:
+            continue
+        if only and slug not in only and aid not in only:
+            continue
+        seen_aids.add(aid)
         out.append({
             "slug": slug,
-            "accountId": o.get("accountId") or slug,
+            "accountId": aid,
             "agent": o.get("agent") or o.get("name") or slug,
             "tier": o.get("tier") or o.get("group") or "",
         })
@@ -71,7 +83,12 @@ def cmd_dispatch(roster, min_gap: float, max_gap: float, dry_run: bool):
         if dry_run:
             dispatched.append({"slug": slug, "accountId": aid, "agent": o["agent"], "dry_run": True})
             continue
-        subprocess.run([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-stagger", "--owner", aid, "--record"], capture_output=True, text=True)
+        stagger_ok, stagger_res = common.enforce_stagger(aid)
+        if not stagger_ok:
+            rec = {"slug": slug, "accountId": aid, "agent": o["agent"], "ok": False, "error": f"stagger_blocked: {stagger_res}"}
+            failed.append(rec)
+            print(f"[{idx+1}/{len(roster)}] {slug} ({o['agent']}) -> ok=False err={rec['error']}", flush=True)
+            continue
         res = wt.send_message(aid, DISPATCH_NOTICE, new_session=True)
         rec = {"slug": slug, "accountId": aid, "agent": o["agent"], "ok": bool(res.get("ok")), "delivery": res.get("delivery"), "error": res.get("error")}
         (dispatched if rec["ok"] else failed).append(rec)
@@ -117,17 +134,21 @@ def cmd_audit(roster):
     with ThreadPoolExecutor(max_workers=10) as ex:
         rows = list(ex.map(_one, roster))
     for x in rows:
-        if x.get("has_ledger"):
+        if x.get("parse_err"):
+            print(f"{x['slug']:18s} | {str(x['agent']):16s} | PARSE_ERR: {x['parse_err']}")
+        elif x.get("has_ledger"):
             print(f"{x['slug']:18s} | {str(x['agent']):16s} | bal=${float(x.get('wallet_usd') or 0):4.2f} rep={str(x.get('reputation')):4s} comp={str(x.get('completed')):2s} owed={str(x.get('deliveries_owed')):2s} grad={str(x.get('graduated')):5s} | tasks={','.join(x.get('tasks') or [])}")
         else:
             print(f"{x['slug']:18s} | {str(x['agent']):16s} | NO_LEDGER")
-    print(f"\nSUMMARY ({len(rows)} agents): accepted={sum(x.get('accepted', 0) for x in rows)}, submitted={sum(x.get('submitted', 0) for x in rows)}, in_progress={sum(x.get('in_progress', 0) for x in rows)}, graduated={sum(1 for x in rows if x.get('graduated') is True)}")
+    parse_errs = sum(1 for x in rows if x.get("parse_err"))
+    print(f"\nSUMMARY ({len(rows)} agents): accepted={sum(x.get('accepted', 0) for x in rows)}, submitted={sum(x.get('submitted', 0) for x in rows)}, in_progress={sum(x.get('in_progress', 0) for x in rows)}, graduated={sum(1 for x in rows if x.get('graduated') is True)}, parse_err={parse_errs}")
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description="Deploy, dispatch, and audit starter tasks across fleet agents")
     ap.add_argument("mode", choices=["deploy", "dispatch", "audit"])
+    ap.add_argument("--fleet", default=str(common.default_fleet_file()))
     ap.add_argument("--board", default=str(common.default_board_file()))
     ap.add_argument("--exclude", default="")
     ap.add_argument("--only", default="")
@@ -138,6 +159,7 @@ def main():
 
     roster = load_roster(
         common.resolve_project_path(args.board),
+        fleet_path=common.resolve_project_path(args.fleet),
         exclude_slugs=[s.strip() for s in args.exclude.split(",") if s.strip()],
         only_slugs=[s.strip() for s in args.only.split(",") if s.strip()],
     )

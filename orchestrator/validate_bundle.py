@@ -18,16 +18,68 @@ if str(SCRIPT_DIR) not in sys.path:
 import guardrails
 
 
+def _build_owner_canonical_map(cfg: dict) -> dict[str, str]:
+    """Map slug / name / botId / accountId (lowercase) -> canonical accountId via fleet.json & board.json."""
+    cmap: dict[str, str] = {}
+    fleet_file = cfg.get("fleet_file")
+    if fleet_file and pathlib.Path(fleet_file).is_file():
+        try:
+            fleet = json.loads(pathlib.Path(fleet_file).read_text(encoding="utf-8"))
+            for a in fleet.get("agents", []):
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("accountId") or "").strip()
+                if not aid:
+                    continue
+                for k in ("accountId", "slug", "name", "botId", "bot_id"):
+                    v = str(a.get(k) or "").strip().lower()
+                    if v:
+                        cmap[v] = aid
+        except Exception:
+            pass
+    board_file = cfg.get("board_file")
+    if board_file and pathlib.Path(board_file).is_file():
+        try:
+            board = json.loads(pathlib.Path(board_file).read_text(encoding="utf-8"))
+            for o in board.get("orders", []):
+                if not isinstance(o, dict):
+                    continue
+                aid = str(o.get("accountId") or "").strip()
+                if not aid:
+                    continue
+                for k in ("accountId", "slug", "agent", "bot_id"):
+                    v = str(o.get(k) or "").strip().lower()
+                    if v and v not in cmap:
+                        cmap[v] = aid
+        except Exception:
+            pass
+    return cmap
+
+
+def canonicalize_owner(raw_owner: str, owner_map: dict[str, str]) -> str:
+    key = (raw_owner or "").strip()
+    if not key:
+        return ""
+    return owner_map.get(key.lower(), key)
+
+
 def validate_bundle_dir(drafts_root: pathlib.Path, excluded_pids: set[int], queue_map: dict, cfg: dict):
     seen_pids = {}
     errors = []
     total = 0
+    owner_map = _build_owner_canonical_map(cfg)
 
     for fp in sorted(drafts_root.glob("*.json")):
         slug = fp.stem
         bundle = json.loads(fp.read_text(encoding="utf-8"))
         drafts = bundle.get("drafts") if isinstance(bundle, dict) else bundle
-        patterns = cfg["patterns"] + guardrails.build_sibling_identity_patterns(cfg, slug)
+        raw_owner = (
+            (bundle.get("accountId") or bundle.get("owner") or slug)
+            if isinstance(bundle, dict)
+            else slug
+        )
+        owner_id = canonicalize_owner(str(raw_owner), owner_map)
+        patterns = cfg["patterns"] + guardrails.build_sibling_identity_patterns(cfg, owner_id)
 
         for obj in drafts:
             total += 1

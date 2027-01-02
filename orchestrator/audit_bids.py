@@ -20,18 +20,26 @@ def main():
     ap = argparse.ArgumentParser(description="Audit an agent's bid drafts for API schema, secret safety, and cross-account dedup")
     ap.add_argument("--slug", required=True)
     ap.add_argument("--round", dest="round_no", type=int, default=1)
+    ap.add_argument("--fleet", default=str(common.default_fleet_file()))
     ap.add_argument("--board", default=str(common.default_board_file()))
     ap.add_argument("--candidates", default=str(common.resolve_project_path(os.environ.get("CLAWHUNT_CAND_FILE") or (common.STATE_DIR / "fresh_queue_candidates.json"))))
     ap.add_argument("--commit", action="store_true", help="Commit cross-account similarity fingerprints if all drafts pass")
     args = ap.parse_args()
 
-    aid = args.slug
-    board_path = common.resolve_project_path(args.board)
-    if board_path.is_file():
-        for o in json.loads(board_path.read_text(encoding="utf-8")).get("orders", []):
-            if o.get("slug") == args.slug or o.get("accountId") == args.slug:
-                aid = o.get("accountId") or args.slug
-                break
+    aid = None
+    fleet_path = common.resolve_project_path(args.fleet)
+    for a in common.load_fleet_doc(fleet_path).get("agents", []):
+        if isinstance(a, dict) and (a.get("slug") == args.slug or a.get("accountId") == args.slug):
+            aid = a.get("accountId") or args.slug
+            break
+    if not aid:
+        board_path = common.resolve_project_path(args.board)
+        if board_path.is_file():
+            for o in json.loads(board_path.read_text(encoding="utf-8")).get("orders", []):
+                if o.get("slug") == args.slug or o.get("accountId") == args.slug:
+                    aid = o.get("accountId") or args.slug
+                    break
+    aid = aid or args.slug
 
     cand_path = common.resolve_project_path(args.candidates)
     cands = {}

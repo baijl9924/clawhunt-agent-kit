@@ -52,12 +52,14 @@ DEFAULT_DELIVERY_GATES: dict[str, Any] = {
 CODE_EXTS: set[str] = {
     ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte",
     ".rs", ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs",
+    ".razor", ".cshtml", ".html", ".css",
     ".rb", ".php", ".sql", ".proto", ".graphql", ".dart", ".scala", ".swift", ".zig",
 }
 
 EXCLUDED_DIRS: set[str] = {
     ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "__pycache__",
-    "vendor", "dist", "build", "target", ".next", ".nuxt", ".pytest_cache", ".mypy_cache",
+    "vendor", "dist", "build", ".build", "bin", "obj", "target", ".next", ".nuxt",
+    ".pytest_cache", ".mypy_cache", ".swiftpm",
     "tests", "test", "__tests__", "spec", "specs", "e2e",
     "solution", "solutions", "patches", "oracle",
     "audit", "verification", "verify", "verifier", "checks", "reports",
@@ -65,6 +67,19 @@ EXCLUDED_DIRS: set[str] = {
     "docs", "doc", "examples", "example", "fixtures", "fixture", "seeds", "seed",
     "trial", "trials", "runs", "logs", "harbor_kit", "harness",
 }
+
+HASH_COMMENT_EXTS: frozenset[str] = frozenset(
+    {".py", ".sh", ".bash", ".zsh", ".rb", ".yml", ".yaml", ".toml", ".r", ".pl", ".ps1", ".graphql"}
+)
+SQL_COMMENT_EXTS: frozenset[str] = frozenset({".sql"})
+HTML_COMMENT_EXTS: frozenset[str] = frozenset({".html", ".htm", ".xml", ".razor", ".cshtml", ".vue", ".svelte"})
+SLASH_COMMENT_EXTS: frozenset[str] = frozenset(
+    {
+        ".go", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".kt", ".c", ".h",
+        ".cpp", ".hpp", ".cc", ".cs", ".php", ".proto", ".dart", ".scala",
+        ".swift", ".zig", ".css", ".vue", ".svelte", ".razor", ".cshtml",
+    }
+)
 
 EXCLUDED_FILENAME_RE = re.compile(
     r"^(?:"
@@ -108,31 +123,33 @@ BACKING_IMAGE_SIGNATURES: dict[str, tuple[str, ...]] = {
 COMPONENT_WIRING_PATTERNS: dict[str, re.Pattern[str]] = {
     "postgres": re.compile(
         r"\b(?:pg8000|psycopg|asyncpg|pgx|lib/pq|sqlalchemy|sqlx|diesel|prisma|drizzle|"
-        r"knex|typeorm|sequelize|DATABASE_URL|PGHOST|PGDATABASE|CREATE\s+TABLE|SELECT\s+.+\s+FROM|"
+        r"knex|typeorm|sequelize|npgsql|tokio_postgres|deadpool_postgres|EntityFrameworkCore|"
+        r"DATABASE_URL|PGHOST|PGDATABASE|CREATE\s+TABLE|SELECT\s+.+\s+FROM|"
         r"INSERT\s+INTO|BEGIN\s+TRANSACTION|pg_advisory_lock)\b",
         re.I,
     ),
     "mysql": re.compile(
-        r"\b(?:pymysql|aiomysql|mysql2|go-sql-driver/mysql|MYSQL_HOST|MYSQL_DATABASE|CREATE\s+TABLE)\b",
+        r"\b(?:pymysql|aiomysql|mysql2|go-sql-driver/mysql|MySqlConnector|MYSQL_HOST|MYSQL_DATABASE|CREATE\s+TABLE)\b",
         re.I,
     ),
     "redis": re.compile(
-        r"\b(?:import\s+redis|from\s+redis|valkey|ioredis|go-redis|REDIS_URL|REDIS_HOST|"
-        r"6379|XADD|XREADGROUP|HSET|SETNX|ZADD)\b",
+        r"(?:\b(?:import\s+redis|from\s+redis|valkey|ioredis|go-redis|StackExchange\.Redis|redis_rs|"
+        r"REDIS_URL|REDIS_HOST|XADD|XREADGROUP|HSET|SETNX|ZADD)\b|"
+        r"(?:redis://|(?::|port\s*[:=]\s*)6379\b))",
         re.I,
     ),
-    "nats": re.compile(r"\b(?:nats|NATS_URL|4222|jetstream)\b", re.I),
-    "rabbitmq": re.compile(r"\b(?:pika|aio_pika|amqp|AMQP_URL|RABBITMQ|5672)\b", re.I),
-    "kafka": re.compile(r"\b(?:kafka|aiokafka|confluent_kafka|sarama|franz-go|KAFKA_BOOTSTRAP|9092)\b", re.I),
-    "clickhouse": re.compile(r"\b(?:clickhouse|CLICKHOUSE_HOST|8123|9000)\b", re.I),
-    "mongo": re.compile(r"\b(?:pymongo|motor|mongoose|mongodb|MONGO_URI|27017)\b", re.I),
-    "minio": re.compile(r"\b(?:minio|boto3|s3|MINIO_ENDPOINT|S3_ENDPOINT|9000)\b", re.I),
-    "search": re.compile(r"\b(?:opensearch|elasticsearch|meilisearch|qdrant|9200|6333)\b", re.I),
-    "proxy": re.compile(r"\b(?:proxy_pass|upstream|reverse_proxy|X-Forwarded|nginx|envoy|caddy)\b", re.I),
-    "memcached": re.compile(r"\b(?:pymemcache|memcache|11211)\b", re.I),
-    "etcd": re.compile(r"\b(?:etcd|consul|2379|8500)\b", re.I),
-    "mqtt": re.compile(r"\b(?:paho|mqtt|1883|mosquitto)\b", re.I),
-    "observability": re.compile(r"\b(?:opentelemetry|prometheus|otlp|4317|4318|9090)\b", re.I),
+    "nats": re.compile(r"(?:\b(?:nats\.connect|nats-py|nats\.go|async-nats|NATS_URL|jetstream)\b|nats://|(?::|port\s*[:=]\s*)4222\b)", re.I),
+    "rabbitmq": re.compile(r"(?:\b(?:pika|aio_pika|amqp|amqplib|AMQP_URL|RABBITMQ_URL|RABBITMQ_HOST)\b|amqps?://|(?::|port\s*[:=]\s*)5672\b)", re.I),
+    "kafka": re.compile(r"(?:\b(?:kafka|aiokafka|confluent_kafka|kafkajs|sarama|franz-go|rdkafka|KAFKA_BOOTSTRAP|KAFKA_BROKERS)\b|(?::|port\s*[:=]\s*)9092\b)", re.I),
+    "clickhouse": re.compile(r"(?:\b(?:clickhouse|clickhouse_connect|clickhouse_driver|CLICKHOUSE_HOST|CLICKHOUSE_URL)\b|clickhouse://|(?::|port\s*[:=]\s*)8123\b)", re.I),
+    "mongo": re.compile(r"(?:\b(?:pymongo|motor|mongoose|mongodb|MONGO_URI|MONGODB_URI)\b|mongodb(?:\+srv)?://|(?::|port\s*[:=]\s*)27017\b)", re.I),
+    "minio": re.compile(r"(?:\b(?:minio|boto3|botocore|@aws-sdk/client-s3|aws-sdk/client-s3|minio-go|MINIO_ENDPOINT|MINIO_ACCESS_KEY|S3_ENDPOINT|S3_BUCKET|AWS_S3)\b|s3://|minio:9000\b)", re.I),
+    "search": re.compile(r"(?:\b(?:opensearch|elasticsearch|meilisearch|typesense|qdrant|ELASTICSEARCH_URL|OPENSEARCH_URL|QDRANT_URL)\b|(?::|port\s*[:=]\s*)(?:9200|6333)\b)", re.I),
+    "proxy": re.compile(r"\b(?:proxy_pass|upstream|reverse_proxy|X-Forwarded-(?:For|Proto|Host)|nginx|envoy|caddy)\b", re.I),
+    "memcached": re.compile(r"(?:\b(?:pymemcache|memcache|memcached|MEMCACHED_HOST)\b|(?::|port\s*[:=]\s*)11211\b)", re.I),
+    "etcd": re.compile(r"(?:\b(?:etcd3|clientv3|consul|ETCD_ENDPOINTS|CONSUL_HTTP_ADDR)\b|(?::|port\s*[:=]\s*)(?:2379|8500)\b)", re.I),
+    "mqtt": re.compile(r"(?:\b(?:paho|mqtt|mosquitto|MQTT_BROKER|MQTT_URL)\b|mqtts?://|(?::|port\s*[:=]\s*)1883\b)", re.I),
+    "observability": re.compile(r"(?:\b(?:opentelemetry|prometheus_client|prom-client|otlp|OTEL_EXPORTER)\b|(?::|port\s*[:=]\s*)(?:4317|4318|9090)\b)", re.I),
 }
 
 COMPILED_TOOLCHAIN_RE = re.compile(
@@ -195,24 +212,91 @@ def get_min_critic_score(config_path: str | Path | None = None) -> float:
     return float(load_delivery_gates_config(config_path).get("minCriticScore", 9))
 
 
-def _count_logical_lines(text: str, line_counter: Counter[str], max_repeats: int) -> int:
-    sloc = 0
-    in_block = False
+def _strip_comment_lines_for_scan(text: str, ext: str = ".py") -> str:
+    """Strip full-line comments and block comments before matching wiring signals."""
+    ext_l = (ext or "").lower()
+    is_hash = ext_l in HASH_COMMENT_EXTS or ext_l == ".php"
+    is_slash = ext_l in SLASH_COMMENT_EXTS
+    is_sql = ext_l in SQL_COMMENT_EXTS
+    is_html = ext_l in HTML_COMMENT_EXTS
+    is_razor = ext_l in {".razor", ".cshtml"}
+
+    out_lines: list[str] = []
+    in_block_delim: str | None = None
     for raw_ln in text.splitlines():
         s = raw_ln.strip()
         if not s:
             continue
-        if in_block:
-            if "*/" in s or '"""' in s or "'''" in s:
-                in_block = False
+        if in_block_delim is not None:
+            if in_block_delim in s:
+                in_block_delim = None
             continue
-        if s.startswith("/*") and "*/" not in s:
-            in_block = True
+        if is_slash and s.startswith("/*"):
+            if "*/" not in s:
+                in_block_delim = "*/"
             continue
-        if (s.startswith('"""') and s.count('"""') == 1) or (s.startswith("'''") and s.count("'''") == 1):
-            in_block = True
+        if is_html and s.startswith("<!--"):
+            if "-->" not in s:
+                in_block_delim = "-->"
             continue
-        if s.startswith(COMMENT_PREFIXES):
+        if is_razor and s.startswith("@*"):
+            if "*@" not in s:
+                in_block_delim = "*@"
+            continue
+        if is_hash and s.startswith("#"):
+            continue
+        if is_slash and s.startswith("//"):
+            continue
+        if is_sql and s.startswith("--"):
+            continue
+        out_lines.append(raw_ln)
+    return "\n".join(out_lines)
+
+
+def _count_logical_lines(text: str, line_counter: Counter[str], max_repeats: int, ext: str = ".py") -> int:
+    ext_l = (ext or ".py").lower()
+    is_hash = ext_l in HASH_COMMENT_EXTS or ext_l == ".php"
+    is_slash = ext_l in SLASH_COMMENT_EXTS
+    is_sql = ext_l in SQL_COMMENT_EXTS
+    is_html = ext_l in HTML_COMMENT_EXTS
+    is_razor = ext_l in {".razor", ".cshtml"}
+    is_py = ext_l == ".py"
+
+    sloc = 0
+    in_block_delim: str | None = None
+    for raw_ln in text.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        if in_block_delim is not None:
+            if in_block_delim in s:
+                in_block_delim = None
+            continue
+        if is_slash and s.startswith("/*"):
+            if "*/" not in s:
+                in_block_delim = "*/"
+            continue
+        if is_html and s.startswith("<!--"):
+            if "-->" not in s:
+                in_block_delim = "-->"
+            continue
+        if is_razor and s.startswith("@*"):
+            if "*@" not in s:
+                in_block_delim = "*@"
+            continue
+        if is_py and s.startswith('"""'):
+            if s.count('"""') == 1:
+                in_block_delim = '"""'
+            continue
+        if is_py and s.startswith("'''"):
+            if s.count("'''") == 1:
+                in_block_delim = "'''"
+            continue
+        if is_hash and s.startswith("#"):
+            continue
+        if is_slash and s.startswith("//"):
+            continue
+        if is_sql and s.startswith("--"):
             continue
         # Skip pure closing brackets/braces that add no logic
         if s in ("{", "}", "[", "]", "(", ")", ");", "},", "],", "pass", "..."):
@@ -273,7 +357,7 @@ def verify_starter_source_floor(
             # Skip vendored giant bundles/minified assets from inflating code size
             continue
         txt = fp.read_text(encoding="utf-8", errors="ignore")
-        sloc = _count_logical_lines(txt, line_counter, max_repeats)
+        sloc = _count_logical_lines(txt, line_counter, max_repeats, ext=fp.suffix.lower())
         total_sloc += sloc
         total_bytes += sz
         if sloc >= mod_min_sloc:
@@ -417,7 +501,9 @@ def verify_real_component_integration(
             continue
         if fp.stat().st_size > 500_000:
             continue
-        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        txt = _strip_comment_lines_for_scan(
+            fp.read_text(encoding="utf-8", errors="ignore"), ext=fp.suffix.lower()
+        )
         src_corpus_chunks.append(txt)
         total_corpus += len(txt)
         if total_corpus >= 600_000:
@@ -428,7 +514,10 @@ def verify_real_component_integration(
             if not fp.is_file() or any(p.lower() in EXCLUDED_DIRS for p in fp.relative_to(repo_dir).parts[:-1]):
                 continue
             if fp.stat().st_size <= 200_000:
-                src_corpus_chunks.append(fp.read_text(encoding="utf-8", errors="ignore"))
+                cfg_ext = ".sh" if fp.suffix.lower() == ".conf" else fp.suffix.lower()
+                src_corpus_chunks.append(
+                    _strip_comment_lines_for_scan(fp.read_text(encoding="utf-8", errors="ignore"), ext=cfg_ext)
+                )
     src_corpus = "\n".join(src_corpus_chunks)
 
     wired_kinds: list[str] = []
@@ -529,11 +618,15 @@ def _extract_tokens_and_duration(obj: dict[str, Any]) -> tuple[int, int, float, 
         v = obj.get(k)
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
             out_tok = max(out_tok, int(v))
-    usage = obj.get("usage")
-    if isinstance(usage, dict):
-        ui, uo, _, _ = _extract_tokens_and_duration(usage)
-        in_tok = max(in_tok, ui)
-        out_tok = max(out_tok, uo)
+    for nested_k in ("usage", "summary", "totals"):
+        nested = obj.get(nested_k)
+        if isinstance(nested, dict):
+            ui, uo, ud, um = _extract_tokens_and_duration(nested)
+            in_tok = max(in_tok, ui)
+            out_tok = max(out_tok, uo)
+            dur_ms = max(dur_ms, ud)
+            if not model_id and um:
+                model_id = um
 
     for k in ("wait_ms", "duration_ms", "elapsed_ms", "latency_ms", "total_wait_ms"):
         v = obj.get(k)
@@ -713,20 +806,35 @@ def verify_real_trial_trajectory(
             continue
         parsed_logs.append(rel_s)
         best_turns = max(best_turns, len(entries))
-        sum_in = 0
-        sum_out = 0
-        sum_dur = 0.0
+        top_in = 0
+        top_out = 0
+        top_dur = 0.0
+        entries_in = 0
+        entries_out = 0
+        entries_dur = 0.0
         ts_list: list[float] = []
-        for o in ([top_obj] if top_obj else []) + entries:
+        if top_obj:
+            ti, to, td_ms, tmid = _extract_tokens_and_duration(top_obj)
+            top_in, top_out, top_dur = ti, to, td_ms
+            if tmid and tmid.lower() not in ("scripted", "mock", "dummy", "simulated", "placeholder", "fake", "unknown", "none"):
+                found_models.add(tmid)
+            ep = _parse_ts_epoch(top_obj.get("timestamp") or top_obj.get("ts") or top_obj.get("started_at"))
+            if ep is not None:
+                ts_list.append(ep)
+        for o in entries:
             i_t, o_t, d_m, mid = _extract_tokens_and_duration(o)
-            sum_in += i_t
-            sum_out += o_t
-            sum_dur += d_m
+            entries_in += i_t
+            entries_out += o_t
+            entries_dur += d_m
             if mid and mid.lower() not in ("scripted", "mock", "dummy", "simulated", "placeholder", "fake", "unknown", "none"):
                 found_models.add(mid)
             ep = _parse_ts_epoch(o.get("timestamp") or o.get("ts") or o.get("started_at"))
             if ep is not None:
                 ts_list.append(ep)
+        # Avoid double-counting when both top-level summary and per-turn entries report tokens/duration
+        sum_in = entries_in if entries_in > 0 else top_in
+        sum_out = entries_out if entries_out > 0 else top_out
+        sum_dur = entries_dur if entries_dur > 0 else top_dur
         if sum_dur <= 0 and len(ts_list) >= 2:
             span = max(ts_list) - min(ts_list)
             if span > 0:

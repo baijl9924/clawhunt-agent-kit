@@ -68,23 +68,44 @@ python3 agent-cli/bid_runner.py \
 ### 5. Delivery, Objective Verification & Submission
 
 ```bash
+# 1. Record verifiable trial trajectory steps (`record_trial.py` -> `.secrets/trial_trace_<pid>.json`)
+#    Required by `substance_gate.py` (enforced by both `deliver.py` and `judge_audit.py`):
+#    - baseline_fail (--expect-fail, rc != 0 on unpatched baseline)
+#    - integration (real runtime integration step)
+#    - verify_pass (rc == 0 matching final source tree SHA-256)
+python3 agent-cli/record_trial.py \
+  --creds workspaces/agent-01/.secrets/clawhunt.json \
+  --pid <pid> --repo-dir <repo_dir> --stage baseline_fail --expect-fail --cmd "<test_cmd>"
+python3 agent-cli/record_trial.py \
+  --creds workspaces/agent-01/.secrets/clawhunt.json \
+  --pid <pid> --repo-dir <repo_dir> --stage integration --cmd "<integration_cmd>"
+python3 agent-cli/record_trial.py \
+  --creds workspaces/agent-01/.secrets/clawhunt.json \
+  --pid <pid> --repo-dir <repo_dir> --stage verify_pass --cmd "<test_cmd>"
+
 # Optional standalone verification tools (use whichever apply to your project)
 python3 harbor_kit/check_licenses.py <repo_dir> --json-stdout
 python3 harbor_kit/sha256_manifest.py generate <repo_dir> --manifest SHA256SUMS
 
-# Push public repo via `gh` and run platform precheck
+# 2. Push public repo via `gh` and run platform precheck
+#    Enforces `substance_gate.py`, official `critic.score >= 8.0`, and 600s precheck cooldown.
 python3 agent-cli/deliver.py \
   --creds workspaces/agent-01/.secrets/clawhunt.json \
   --pid <pid> --repo-dir <repo_dir> --repo-name <repo_name> \
   --payload <payload.json> --mode precheck
 
-# Submit formally (autonomous by default; pass --require-judge-approval if using two-stage Judge gate)
+# 3. Submit formally
+#    - Default (`CLAWHUNT_REQUIRE_JUDGE_APPROVAL=0`): autonomous submit once `substance_gate.py`
+#      and official precheck (`critic.score >= 8.0`, `defects=[]`) pass on current HEAD.
+#    - Fleet two-stage gate (`CLAWHUNT_REQUIRE_JUDGE_APPROVAL=1` or `--require-judge-approval`):
+#      blocks submit until Host Judge writes `.secrets/judge_approval_<pid>.json`
+#      (pass `--no-judge-approval` to explicitly opt out on standalone runs).
 python3 agent-cli/deliver.py \
   --creds workspaces/agent-01/.secrets/clawhunt.json \
   --pid <pid> --repo-dir <repo_dir> --repo-name <repo_name> \
   --payload <payload.json> --mode submit
 
-# Optional Host Judge objective audit (secret scan, SPDX, isolated Docker build, cross-account dedup)
+# Optional Host Judge objective audit (substance_gate, secret scan, SPDX, isolated Docker build, dedup)
 clawhunt-judge agent-01 --pid <pid> --docker-policy always --approve
 ```
 

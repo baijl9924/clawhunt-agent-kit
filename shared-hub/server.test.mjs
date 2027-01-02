@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHmac } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1002,5 +1003,294 @@ describe('shared-hub v2.2 HTTP, Security, SSE, MCP, and CLI integration', () => 
     const approvedList = await reqJson(baseUrl, '/claims?state=approved', { token: MASTER_TOKEN })
     assert.equal(approvedList.status, 200)
     assert.ok(approvedList.data.active.some((c) => c.task_id === 'deliver-hb-1'))
+  })
+
+  it('enforces GET /file Content-Length, master-only /api/clawhunt/notify, board-only hub_board_append, MCP Origin & body limits, POST /gw-auth/logout, security headers, and expanded SENSITIVE_RE', async () => {
+    // 1. GET /file returns exact Content-Length header (including multibyte UTF-8)
+    const multiByteBody = 'hello 世界 🚀\n'.repeat(10)
+    const expectedBytes = Buffer.byteLength(multiByteBody, 'utf8')
+    const putUtf8 = await reqJson(baseUrl, '/file?path=notes/content-len-test.txt', {
+      method: 'PUT',
+      token: MASTER_TOKEN,
+      body: multiByteBody,
+    })
+    assert.equal(putUtf8.status, 200)
+    const getUtf8 = await fetch(`${baseUrl}/file?path=notes/content-len-test.txt`, {
+      headers: { Authorization: `Bearer ${MASTER_TOKEN}` },
+    })
+    assert.equal(getUtf8.status, 200)
+    assert.equal(Number(getUtf8.headers.get('content-length')), expectedBytes)
+    assert.equal(await getUtf8.text(), multiByteBody)
+
+    // 2. Security headers on API & HTML endpoints
+    assert.equal(getUtf8.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(getUtf8.headers.get('x-frame-options'), 'DENY')
+    assert.equal(getUtf8.headers.get('referrer-policy'), 'no-referrer')
+    assert.ok(getUtf8.headers.get('content-security-policy')?.includes("default-src 'none'"))
+
+    const healthRes = await fetch(`${baseUrl}/health`)
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(healthRes.headers.get('x-frame-options'), 'DENY')
+    assert.equal(healthRes.headers.get('referrer-policy'), 'no-referrer')
+
+    // 3. /api/clawhunt/notify and /clawhunt/notify are master-only
+    const agentNotify1 = await reqJson(baseUrl, '/api/clawhunt/notify', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      body: { event: 'spoof', note: 'agent attempt' },
+    })
+    assert.equal(agentNotify1.status, 403)
+    const agentNotify2 = await reqJson(baseUrl, '/clawhunt/notify', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      body: { event: 'spoof', note: 'agent attempt' },
+    })
+    assert.equal(agentNotify2.status, 403)
+
+    // 4. MCP hub_board_append strictly restricted to COMPACTABLE_BOARDS
+    const mcpBadBoard = await reqJson(baseUrl, '/mcp', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      body: {
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'hub_board_append', arguments: { path: 'work/not-a-board.md', text: '- spoof' } },
+      },
+    })
+    assert.equal(mcpBadBoard.status, 200)
+    assert.equal(mcpBadBoard.data.result.isError, true)
+
+    const mcpGoodBoard = await reqJson(baseUrl, '/mcp', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      body: {
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: { name: 'hub_board_append', arguments: { path: 'BOARD-code.md', text: '- valid mcp board note' } },
+      },
+    })
+    assert.equal(mcpGoodBoard.status, 200)
+    assert.equal(mcpGoodBoard.data.result.isError, false)
+
+    // 5. MCP Origin header validation (absent & localhost allowed; untrusted external origin rejected with 403)
+    const mcpLocalOrigin = await reqJson(baseUrl, '/mcp', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      headers: { Origin: baseUrl },
+      body: { jsonrpc: '2.0', id: 103, method: 'ping' },
+    })
+    assert.equal(mcpLocalOrigin.status, 200)
+
+    const mcpEvilOrigin = await reqJson(baseUrl, '/mcp', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      headers: { Origin: 'https://evil.example' },
+      body: { jsonrpc: '2.0', id: 104, method: 'ping' },
+    })
+    assert.equal(mcpEvilOrigin.status, 403)
+
+    // 6. Tightened JSON & /mcp body limit (256 KiB) while raw /file allows larger uploads
+    const hugeJsonPayload = JSON.stringify({ title: 'huge', solution: 'x'.repeat(270 * 1024) })
+    const kbTooBig = await reqJson(baseUrl, '/kb', {
+      method: 'POST',
+      token: MASTER_TOKEN,
+      headers: { 'Content-Type': 'application/json' },
+      body: hugeJsonPayload,
+    })
+    assert.equal(kbTooBig.status, 413)
+
+    const mcpTooBig = await reqJson(baseUrl, '/mcp', {
+      method: 'POST',
+      token: AGENT_A_TOKEN,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 105, method: 'ping', params: { pad: 'y'.repeat(270 * 1024) } }),
+    })
+    assert.equal(mcpTooBig.status, 413)
+
+    const rawFile300k = await reqJson(baseUrl, '/file?path=work/raw-300k.bin', {
+      method: 'PUT',
+      token: MASTER_TOKEN,
+      body: 'z'.repeat(300 * 1024),
+    })
+    assert.equal(rawFile300k.status, 200)
+
+    // 7. /gw-auth/logout requires POST (GET rejected with 405), and ephemeral GW_SIGN_KEY rejects SHARED_TOKEN-forged cookie
+    const ephPayload = Buffer.from(JSON.stringify({ u: 'botark', exp: Math.floor(Date.now() / 1000) + 3600 }), 'utf8').toString('base64url')
+    const ephForgedKey = createHmac('sha256', MASTER_TOKEN).update('botark-gw-session-v1').digest()
+    const ephForgedSig = createHmac('sha256', ephForgedKey).update(ephPayload).digest('base64url')
+    const ephForgedVerify = await fetch(`${baseUrl}/gw-auth/verify`, {
+      headers: { Cookie: `botark_gw=${encodeURIComponent(`${ephPayload}.${ephForgedSig}`)}` },
+    })
+    assert.equal(ephForgedVerify.status, 401, 'Even without GATEWAY_SESSION_SECRET, SHARED_TOKEN must not sign cookies')
+
+    const getLogout = await fetch(`${baseUrl}/gw-auth/logout`, { redirect: 'manual' })
+    assert.equal(getLogout.status, 405)
+    assert.equal(getLogout.headers.get('allow'), 'POST')
+    const postLogout = await fetch(`${baseUrl}/gw-auth/logout`, { method: 'POST', redirect: 'manual' })
+    assert.equal(postLogout.status, 302)
+    assert.ok(postLogout.headers.get('set-cookie')?.includes('Max-Age=0'))
+
+    // 8. Expanded SENSITIVE_RE blocks newly added sensitive filenames & patterns
+    const sensitivePaths = [
+      'hosts.yml',
+      'sub/hosts.yaml',
+      'wave2_vault.json',
+      'api_creds.json',
+      'apple_key.p8',
+      'keystore.jks',
+      'id_ecdsa',
+      'id_dsa',
+      '.netrc',
+      '.npmrc',
+      'mail-registry.md',
+      'muse-login-emails.md',
+      'wallet-registry.md',
+    ]
+    for (const sp of sensitivePaths) {
+      const rGet = await reqJson(baseUrl, `/file?path=${encodeURIComponent(sp)}`, { token: AGENT_A_TOKEN })
+      assert.equal(rGet.status, 403, `Expected 403 on GET /file?path=${sp}`)
+      const rPut = await reqJson(baseUrl, `/file?path=${encodeURIComponent(sp)}`, {
+        method: 'PUT',
+        token: MASTER_TOKEN,
+        body: 'secret',
+      })
+      assert.equal(rPut.status, 403, `Expected 403 on PUT /file?path=${sp}`)
+    }
+  })
+})
+
+describe('shared-hub v2.2 gateway isolation, MAX_KB cap, and master SSE cap', () => {
+  it('separates GATEWAY_SESSION_SECRET from SHARED_TOKEN and requires trusted origin unconditionally on /gw-auth/open/*', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'shared-hub-gwsec-'))
+    // Must reject identical GATEWAY_SESSION_SECRET === SHARED_TOKEN
+    assert.throws(
+      () =>
+        createSharedHub({
+          root: dir,
+          host: '127.0.0.1',
+          port: 0,
+          token: MASTER_TOKEN,
+          gatewaySessionSecret: MASTER_TOKEN,
+        }),
+      /distinct from SHARED_TOKEN/
+    )
+
+    const gwSecret = 'dedicated-gateway-session-secret-9876543210'
+    const hubUntrusted = createSharedHub({
+      root: dir,
+      host: '127.0.0.1',
+      port: 0,
+      token: MASTER_TOKEN,
+      gatewaySessionSecret: gwSecret,
+      gatewayUser: 'botark',
+      gatewayPass: 'gw-pass-1234',
+      botarkVncPass: 'vnc-secret-xyz',
+      // Intentionally exclude 127.0.0.1 to simulate a sibling container (e.g. agent-runner)
+      trustedProxyIps: '10.255.255.1',
+      maxKb: 3,
+      maxSseClients: 10,
+      maxSsePerMaster: 2,
+    })
+
+    try {
+      const { port } = await hubUntrusted.start()
+      const url = `http://127.0.0.1:${port}`
+
+      // Forging a cookie using SHARED_TOKEN MUST FAIL!
+      const payload = Buffer.from(JSON.stringify({ u: 'botark', exp: Math.floor(Date.now() / 1000) + 3600 }), 'utf8').toString('base64url')
+      const forgedKey = createHmac('sha256', MASTER_TOKEN).update('botark-gw-session-v1').digest()
+      const forgedSig = createHmac('sha256', forgedKey).update(payload).digest('base64url')
+      const forgedCookie = `botark_gw=${encodeURIComponent(`${payload}.${forgedSig}`)}`
+
+      const verifyForged = await fetch(`${url}/gw-auth/verify`, { headers: { Cookie: forgedCookie } })
+      assert.equal(verifyForged.status, 401, 'Cookie forged with SHARED_TOKEN must be rejected')
+
+      // Legitimate login issues a valid cookie signed with GATEWAY_SESSION_SECRET
+      const loginRes = await fetch(`${url}/gw-auth/login`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'username=botark&password=gw-pass-1234&next=/',
+      })
+      assert.equal(loginRes.status, 302)
+      const setCookie = loginRes.headers.get('set-cookie') || ''
+      const validCookie = setCookie.split(';')[0]
+      assert.ok(validCookie.startsWith('botark_gw='))
+
+      const verifyGood = await fetch(`${url}/gw-auth/verify`, { headers: { Cookie: validCookie } })
+      assert.equal(verifyGood.status, 200)
+
+      // Even with BOTH a valid gateway cookie AND MASTER_TOKEN, untrusted remote IP MUST get 403 on /gw-auth/open/botark!
+      const openUntrusted = await fetch(`${url}/gw-auth/open/botark`, {
+        redirect: 'manual',
+        headers: {
+          Authorization: `Bearer ${MASTER_TOKEN}`,
+          Cookie: validCookie,
+        },
+      })
+      assert.equal(openUntrusted.status, 403, 'Untrusted origin must be blocked even with valid cookie and master token')
+      const openBody = await openUntrusted.text()
+      assert.ok(!openBody.includes('vnc-secret-xyz'), 'VNC password must never leak on rejected open request')
+
+      // MAX_KB cap (maxKb=3): inserting 5 entries retains only newest 3 and removes evicted kb/*.md files
+      for (let i = 1; i <= 5; i++) {
+        const r = await reqJson(url, '/kb', {
+          method: 'POST',
+          token: MASTER_TOKEN,
+          body: { title: `kb-cap-${i}`, solution: `solution-${i}`, author: 'master' },
+        })
+        assert.equal(r.status, 200)
+      }
+      const kbList = await reqJson(url, '/kb?limit=20', { token: MASTER_TOKEN })
+      assert.equal(kbList.status, 200)
+      assert.equal(kbList.data.count, 3)
+      const titles = kbList.data.results.map((x) => x.title)
+      assert.deepEqual(titles, ['kb-cap-5', 'kb-cap-4', 'kb-cap-3'])
+      const kbFiles = await readdir(join(dir, 'kb'))
+      assert.equal(kbFiles.length, 3, 'Evicted KB markdown files must be removed from disk')
+
+      // Master SSE per-key cap (maxSsePerMaster=2) prevents exhausting global SSE pool
+      const ac1 = new AbortController()
+      const ac2 = new AbortController()
+      const s1 = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${MASTER_TOKEN}` }, signal: ac1.signal })
+      const s2 = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${MASTER_TOKEN}` }, signal: ac2.signal })
+      const s3 = await fetch(`${url}/events`, { headers: { Authorization: `Bearer ${MASTER_TOKEN}` } })
+      assert.equal(s1.status, 200)
+      assert.equal(s2.status, 200)
+      assert.equal(s3.status, 429)
+      ac1.abort()
+      ac2.abort()
+      await new Promise((r) => setTimeout(r, 30))
+    } finally {
+      await hubUntrusted.close()
+    }
+
+    // Trusted origin WITH valid gateway cookie succeeds on /gw-auth/open/botark (302)
+    const hubTrusted = createSharedHub({
+      root: dir,
+      host: '127.0.0.1',
+      port: 0,
+      token: MASTER_TOKEN,
+      gatewaySessionSecret: gwSecret,
+      gatewayUser: 'botark',
+      gatewayPass: 'gw-pass-1234',
+      botarkVncPass: 'vnc-secret-xyz',
+      trustedProxyIps: '127.0.0.1,172.18.0.1',
+    })
+    try {
+      const { port } = await hubTrusted.start()
+      const url = `http://127.0.0.1:${port}`
+      const openTrusted = await fetch(`${url}/gw-auth/open/botark`, {
+        redirect: 'manual',
+        headers: { Authorization: `Bearer ${MASTER_TOKEN}` },
+      })
+      assert.equal(openTrusted.status, 302)
+      assert.ok(openTrusted.headers.get('location')?.includes('/botark/vnc.html'))
+    } finally {
+      await hubTrusted.close()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

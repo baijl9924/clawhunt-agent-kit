@@ -2,7 +2,7 @@
 """Style-neutral safety & coordination guardrails:
   - Atomic claim locks (`claim` / `release` / `list`)
   - Proxy environment isolation check (`check-env`)
-  - Owner-aware secret & sibling-identity leak scan (`scan`)
+  - Owner-aware secret & sibling-identity leak scan (`scan`, including `.git/config`)
   - Platform API schema + safety + cross-account MinHash dedup (`check-bid`, `check-similarity`)
   - Fleet stagger pacing (`check-stagger`)
 
@@ -29,8 +29,12 @@ import common
 GENERIC_SECRET_PATTERNS = [
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("github_fine_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("api_secret_key", re.compile(r"\b(?:cph|oc_sk|sk-live|sk-proj)_[A-Za-z0-9_-]{16,}\b")),
-    ("private_key", re.compile(r"-----BEGIN (?:OPENSSH|RSA|EC|PRIVATE) KEY-----")),
+    ("api_secret_key", re.compile(r"\b(?:cph_[A-Za-z0-9_-]{16,}|oc_sk_[A-Za-z0-9_-]{16,}|sk-(?:proj|ant|live)-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9_-]{16,})\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE KEY-----|-----BEGIN (?:OPENSSH|RSA|EC|DSA|ENCRYPTED|PRIVATE) KEY-----")),
+    ("bearer_token", re.compile(r"\bBearer\s+(?!(?:your[_-]|example|placeholder|dummy|fake[_-]|sample|changeme|redacted|<|\{|\$))[A-Za-z0-9._~+/=-]{20,}\b")),
+    ("adopt_url_leak", re.compile(r"(?:https?://)?clawhunt\.store/[^\s\"']*adopt[^\s\"']*", re.I)),
 ]
 
 # Platform API maximum field caps (only upper bounds enforced by the API, no style minimums)
@@ -123,9 +127,7 @@ def load_config(config_path: str | None = None) -> dict:
         if isinstance(item, dict) and item.get("name") and item.get("regex")
     ]
     id_tokens = [str(t).strip() for t in (cfg.get("forbiddenIdentityTokens") or []) if len(str(t).strip()) >= 4]
-    if id_tokens:
-        escaped = "|".join(re.escape(t) for t in sorted(set(id_tokens)))
-        extra_patterns.append(("cross_identity_leak", re.compile(rf"\b(?:{escaped})\b", re.I)))
+    identity_groups = [g for g in (cfg.get("identityGroups") or []) if isinstance(g, list)]
 
     return {
         "state_file": state_file,
@@ -138,27 +140,53 @@ def load_config(config_path: str | None = None) -> dict:
         "port_prefixes": port_prefixes,
         "max_similarity": float(cfg.get("maxCrossAccountSimilarity", 0.35)),
         "shingle_cap": int(cfg.get("shingleCap", 600)),
-        "max_per_kind": int(cfg.get("maxFingerprintsPerKind", 400)),
+        "max_per_kind": int(cfg.get("maxFingerprintsPerKind", 2000)),
         "min_global_gap_sec": int(cfg.get("minGlobalDispatchGapSec", 12)),
         "min_owner_gap_sec": int(cfg.get("minOwnerDispatchGapSec", 30)),
+        "forbidden_identity_tokens": sorted(set(id_tokens)),
+        "identity_groups": identity_groups,
         "patterns": GENERIC_SECRET_PATTERNS + extra_patterns,
     }
 
 
 def with_locked_json(state_file: pathlib.Path, default_factory, fn):
+    """Atomic JSON read-modify-write guarded by a sidecar `.lock` file + temp + fsync + os.replace (0600)."""
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(state_file, "a+", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        f.seek(0)
-        raw = f.read().strip()
-        data = json.loads(raw) if raw else default_factory()
+    lock_file = state_file.parent / f"{state_file.name}.lock"
+    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        lf = os.fdopen(lock_fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    with lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if state_file.is_file():
+            raw = state_file.read_text(encoding="utf-8").strip()
+            data = json.loads(raw) if raw else default_factory()
+        else:
+            data = default_factory()
         now = int(time.time())
         result = fn(data, now)
-        f.seek(0)
-        f.truncate()
-        f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        tmp_file = state_file.parent / f".{state_file.name}.{os.getpid()}.{random.randint(1000, 9999)}.tmp"
+        tfd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                tf.write(payload)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(str(tmp_file), str(state_file))
+            try:
+                os.chmod(state_file, 0o600)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return result
 
 
@@ -172,6 +200,7 @@ def normalize_for_similarity(text: str) -> str:
 
 
 def build_shingles(text: str, k_words: int = 4, k_chars: int = 6, max_shingles: int = 600):
+    """Build stride-1 character + word bottom-k MinHash sketch (immune to 1-char parity shifts)."""
     norm = normalize_for_similarity(text)
     tokens = norm.split()
     shingles = set()
@@ -180,11 +209,34 @@ def build_shingles(text: str, k_words: int = 4, k_chars: int = 6, max_shingles: 
             shingles.add("w:" + " ".join(tokens[i : i + k_words]))
     compact = re.sub(r"\s+", "", norm)
     if len(compact) >= k_chars:
-        for i in range(0, len(compact) - k_chars + 1, 2):
+        for i in range(0, len(compact) - k_chars + 1):
             shingles.add("c:" + compact[i : i + k_chars])
     hashed = sorted({hashlib.sha1(s.encode("utf-8")).hexdigest()[:10] for s in shingles})[:max_shingles]
     opening = hashlib.sha1(norm[:100].encode("utf-8")).hexdigest()[:16] if norm else ""
     return hashed, opening
+
+
+def build_opening_shingles(text: str, k_words: int = 3, k_chars: int = 5, max_shingles: int = 64) -> list[str]:
+    """Build stride-1 shingles over the first sentence / opening clause for fuzzy opening dedup."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    first_chunk = re.split(r"(?:[.!?。！？](?:\s|$)|\n+)", raw, maxsplit=1)[0].strip()
+    norm_first = normalize_for_similarity(first_chunk)
+    norm_all = normalize_for_similarity(raw)
+    opening_text = norm_first if 20 <= len(norm_first) <= 180 else norm_all[:140]
+    if not opening_text:
+        return []
+    shingles = set()
+    tokens = opening_text.split()
+    if len(tokens) >= k_words:
+        for i in range(len(tokens) - k_words + 1):
+            shingles.add("ow:" + " ".join(tokens[i : i + k_words]))
+    compact = re.sub(r"\s+", "", opening_text)
+    if len(compact) >= k_chars:
+        for i in range(0, len(compact) - k_chars + 1):
+            shingles.add("oc:" + compact[i : i + k_chars])
+    return sorted({hashlib.sha1(s.encode("utf-8")).hexdigest()[:10] for s in shingles})[:max_shingles]
 
 
 def jaccard(a_list, b_list, cap: int = 600) -> float:
@@ -209,10 +261,9 @@ def jaccard(a_list, b_list, cap: int = 600) -> float:
 
 
 def build_sibling_identity_patterns(cfg, owner: str = ""):
-    """Build owner-aware regexes for OTHER fleet accounts' slugs, names, and GitHub handles."""
-    if not owner:
-        return []
-    owner_low = owner.strip().lower()
+    """Build owner-aware regexes for OTHER fleet accounts' slugs, names, and GitHub handles,
+    plus owner-filtered forbiddenIdentityTokens."""
+    owner_low = (owner or "").strip().lower()
     groups = []
 
     def _add_group(tokens):
@@ -229,6 +280,9 @@ def build_sibling_identity_patterns(cfg, owner: str = ""):
         else:
             groups.append(cleaned)
 
+    for g in cfg.get("identity_groups") or []:
+        _add_group(g)
+
     board_file = cfg.get("board_file")
     if board_file and board_file.is_file():
         try:
@@ -244,24 +298,47 @@ def build_sibling_identity_patterns(cfg, owner: str = ""):
             fleet = json.loads(fleet_file.read_text(encoding="utf-8"))
             for a in fleet.get("agents", []):
                 if isinstance(a, dict):
-                    _add_group([a.get("accountId"), a.get("slug"), a.get("name"), a.get("github_user"), a.get("bot_id")])
+                    _add_group([a.get("accountId"), a.get("slug"), a.get("name"), a.get("github_user"), a.get("bot_id"), a.get("botId")])
         except Exception:
             pass
 
-    own_tokens = {owner_low}
+    own_tokens = {owner_low} if owner_low else set()
     other_tokens = set()
-    for g in groups:
-        if owner_low in g:
-            own_tokens |= g
-        else:
+    if owner_low:
+        for g in groups:
+            if owner_low in g:
+                own_tokens |= g
+            else:
+                other_tokens |= g
+    else:
+        for g in groups:
             other_tokens |= g
 
-    other_tokens -= own_tokens
-    other_tokens = {t for t in other_tokens if len(t) >= 6 and t not in {"default", "your-github-handle-1", "your-github-handle-2"}}
-    if not other_tokens:
-        return []
-    escaped = "|".join(re.escape(t) for t in sorted(other_tokens))
-    return [("cross_account_sibling_leak", re.compile(rf"\b(?:{escaped})\b", re.I))]
+    # Owner-aware forbiddenIdentityTokens: exclude owner's own public name/handle when --owner is set
+    # (never exempt internal IDs/slugs or non-owner tokens)
+    exempt_own = {
+        t for t in own_tokens
+        if not t.startswith(("acc_", "bot_", "muse-"))
+    }
+    patterns = []
+    cfg_id_tokens = [
+        t for t in (cfg.get("forbidden_identity_tokens") or [])
+        if t.lower() not in exempt_own
+    ]
+    if cfg_id_tokens:
+        escaped_cfg = "|".join(re.escape(t) for t in sorted(set(cfg_id_tokens), key=str.lower))
+        patterns.append(("cross_identity_leak", re.compile(rf"\b(?:{escaped_cfg})\b", re.I)))
+
+    if owner_low:
+        other_tokens -= own_tokens
+        other_tokens = {
+            t for t in other_tokens
+            if len(t) >= 6 and t not in {"default", "your-github-handle-1", "your-github-handle-2"}
+        }
+        if other_tokens:
+            escaped = "|".join(re.escape(t) for t in sorted(other_tokens))
+            patterns.append(("cross_account_sibling_leak", re.compile(rf"\b(?:{escaped})\b", re.I)))
+    return patterns
 
 
 def load_owner_profile(profiles_file: pathlib.Path, owner: str):
@@ -273,8 +350,9 @@ def load_owner_profile(profiles_file: pathlib.Path, owner: str):
 
 def check_similarity_against_store(cfg, owner: str, kind: str, text: str, commit: bool = False, ref_id: str = ""):
     cap = int(cfg.get("shingle_cap", 600))
-    max_per_kind = int(cfg.get("max_per_kind", 400))
+    max_per_kind = int(cfg.get("max_per_kind", 2000))
     shingles, opening = build_shingles(text, max_shingles=cap)
+    opening_shingles = build_opening_shingles(text)
     max_sim = cfg["max_similarity"]
 
     def op(data, now):
@@ -288,20 +366,42 @@ def check_similarity_against_store(cfg, owner: str, kind: str, text: str, commit
                 continue
             sim = jaccard(shingles, rec.get("shingles", []), cap=cap)
             same_open = bool(opening and rec.get("opening") and opening == rec.get("opening"))
+            open_sim = (
+                jaccard(opening_shingles, rec.get("openingShingles", []), cap=64)
+                if (opening_shingles and rec.get("openingShingles"))
+                else 0.0
+            )
+            similar_open = open_sim > 0.60
             if sim > best_sim:
                 best_sim = sim
                 best_owner = rec.get("owner")
-            if sim > max_sim or same_open:
+            if sim > max_sim or same_open or similar_open:
                 collisions.append({
                     "owner": rec.get("owner"),
                     "refId": rec.get("refId", ""),
                     "similarity": round(sim, 4),
                     "identicalOpening": same_open,
+                    "similarOpening": similar_open,
+                    "openingSimilarity": round(open_sim, 4),
                 })
 
         ok = len(collisions) == 0
         if ok and commit:
-            records.append({"owner": owner, "kind": kind, "refId": ref_id, "at": now, "opening": opening, "shingles": shingles[:cap]})
+            ref_s = str(ref_id or "")
+            if ref_s:
+                records = [
+                    r for r in records
+                    if not (r.get("owner") == owner and r.get("kind") == kind and str(r.get("refId", "")) == ref_s)
+                ]
+            records.append({
+                "owner": owner,
+                "kind": kind,
+                "refId": ref_s,
+                "at": now,
+                "opening": opening,
+                "openingShingles": opening_shingles,
+                "shingles": shingles[:cap],
+            })
             buckets = {}
             for r in records:
                 buckets.setdefault(r.get("kind", "unknown"), []).append(r)
@@ -324,6 +424,64 @@ def check_similarity_against_store(cfg, owner: str, kind: str, text: str, commit
         }
 
     return with_locked_json(cfg["fingerprints_file"], lambda: {"records": []}, op)
+
+
+def _iter_scan_files(root: pathlib.Path) -> list[pathlib.Path]:
+    if root.is_file():
+        return [root]
+    files = [
+        fp for fp in root.rglob("*")
+        if fp.is_file() and not fp.is_symlink() and ".git" not in fp.parts and "node_modules" not in fp.parts
+    ]
+    # Explicitly include .git/config files to catch embedded PAT credentials or sibling remotes
+    for git_cfg in root.rglob("config"):
+        if git_cfg.is_file() and not git_cfg.is_symlink() and len(git_cfg.parts) >= 2 and git_cfg.parent.name == ".git":
+            if "node_modules" not in git_cfg.parts:
+                files.append(git_cfg)
+    return files
+
+
+def _scan_file_text(fp: pathlib.Path, scan_patterns: list, findings: list):
+    try:
+        sz = fp.stat().st_size
+    except OSError:
+        return
+    if sz <= 2 * 1024 * 1024:
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            return
+        for label, pat in scan_patterns:
+            m = pat.search(text)
+            if m:
+                findings.append({"file": str(fp), "rule": label, "match": m.group(0)[:32] if label.startswith("cross_") else "<REDACTED>"})
+        return
+    # Stream-scan large non-binary files up to 20 MiB in 512 KiB overlapping chunks
+    if sz > 20 * 1024 * 1024:
+        return
+    try:
+        with open(fp, "rb") as f:
+            head = f.read(4096)
+            if b"\x00" in head:
+                return
+            f.seek(0)
+            matched_rules = set()
+            tail = ""
+            while True:
+                raw = f.read(512 * 1024)
+                if not raw:
+                    break
+                chunk = tail + raw.decode("utf-8", errors="ignore")
+                for label, pat in scan_patterns:
+                    if label in matched_rules:
+                        continue
+                    m = pat.search(chunk)
+                    if m:
+                        matched_rules.add(label)
+                        findings.append({"file": str(fp), "rule": label, "match": m.group(0)[:32] if label.startswith("cross_") else "<REDACTED>"})
+                tail = chunk[-256:]
+    except Exception:
+        return
 
 
 def main():
@@ -465,18 +623,9 @@ def main():
         root = pathlib.Path(args.path)
         findings = []
         scan_patterns = cfg["patterns"] + build_sibling_identity_patterns(cfg, args.owner)
-        files = [root] if root.is_file() else [fp for fp in root.rglob("*") if fp.is_file() and ".git" not in fp.parts and "node_modules" not in fp.parts]
+        files = _iter_scan_files(root)
         for fp in files:
-            if fp.stat().st_size > 2 * 1024 * 1024:
-                continue
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                continue
-            for label, pat in scan_patterns:
-                m = pat.search(text)
-                if m:
-                    findings.append({"file": str(fp), "rule": label, "match": m.group(0)[:32] if label.startswith("cross_") else "<REDACTED>"})
+            _scan_file_text(fp, scan_patterns, findings)
         out = {"ok": len(findings) == 0, "scannedFiles": len(files), "findings": findings}
         print(json.dumps(out, ensure_ascii=False, indent=2))
         sys.exit(0 if out["ok"] else 4)

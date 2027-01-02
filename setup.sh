@@ -55,18 +55,19 @@ ln -sf "$ROOT_DIR/orchestrator/personas.py" "$ROOT_DIR/bin/clawhunt-personas"
 ln -sf "$ROOT_DIR/orchestrator/judge_audit.py" "$ROOT_DIR/bin/clawhunt-judge"
 chmod +x "$ROOT_DIR"/orchestrator/*.py "$ROOT_DIR"/agent-cli/*.py "$ROOT_DIR"/harbor_kit/*.py "$ROOT_DIR"/harbor_kit/*.sh 2>/dev/null || true
 
-# Seed local workspace directories from config/fleet.json
+# Seed local workspace directories from config/fleet.json (canonical: slug or accountId)
 python3 - "$ROOT_DIR" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "orchestrator"))
+import common
 fleet_p = root / "config" / "fleet.json"
 if fleet_p.is_file():
     data = json.loads(fleet_p.read_text(encoding="utf-8"))
     for a in data.get("agents", []):
-        aid = a.get("accountId") or a.get("slug")
-        if not aid:
+        if not isinstance(a, dict) or not (a.get("slug") or a.get("accountId")):
             continue
-        ws = root / "workspaces" / aid
+        ws = common.resolve_agent_workspace(a, create=True)
         for sub in (".secrets", "work", "scripts", "inbox"):
             (ws / sub).mkdir(parents=True, exist_ok=True)
         (ws / ".secrets").chmod(0o700)

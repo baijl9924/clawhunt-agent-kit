@@ -18,6 +18,7 @@ services:
       HOST: 0.0.0.0
       PORT: "18790"
       SHARED_TOKEN: ${SHARED_TOKEN:?Run ./setup.sh or set SHARED_TOKEN in .env}
+      GATEWAY_SESSION_SECRET: ${GATEWAY_SESSION_SECRET:-}
       GATEWAY_USER: ${GATEWAY_USER:-admin}
       GATEWAY_PASSWORD: ${GATEWAY_PASSWORD:-}
     ports:
@@ -41,6 +42,7 @@ services:
   #      docker compose --profile proxy up -d
   #    Provides isolated per-agent local proxy listener ports (e.g. 20001..21030)
   #    managed by orchestrator/proxy_pool_guardian.py.
+  #    Security: set a strong `secret:` in config/proxy-hub/config.yaml before enabling.
   # ===========================================================================
   proxy-hub:
     profiles: ["proxy"]
@@ -51,26 +53,40 @@ services:
       - ./config/proxy-hub/config.yaml:/root/.config/mihomo/config.yaml:ro
     ports:
       - "127.0.0.1:${PROXY_HUB_API_PORT:-9090}:9090"
+      # Optional: expose specific per-agent loopback proxy ports to host processes only:
+      # - "127.0.0.1:20001-20020:20001-20020"
     networks:
       - clawhunt-net
 
   # ===========================================================================
   # 3. Optional Isolated Worker Sandbox — build & enter with:
-  #      docker compose --profile sandbox run --rm worker-sandbox bash
+  #      WORKER_UID=$(id -u) WORKER_GID=$(id -g) docker compose --profile sandbox run --rm worker-sandbox bash
   #    Clean Python 3.12 + git + GitHub CLI (`gh`) container with `agent-cli/`
   #    pre-mounted so a worker runs isolated from host credentials.
+  #    Security: set a scoped per-agent `WORKER_HUB_TOKEN` in `.env` (via Shared-Hub
+  #    tokens.json) rather than passing the master `SHARED_TOKEN` to untrusted workers.
   # ===========================================================================
   worker-sandbox:
     profiles: ["sandbox"]
     build:
       context: .
       dockerfile: docker/worker-sandbox.Dockerfile
+      args:
+        AGENT_UID: ${WORKER_UID:-1000}
+        AGENT_GID: ${WORKER_GID:-1000}
+    user: "${WORKER_UID:-1000}:${WORKER_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
     working_dir: /workspace
     environment:
+      HOME: /workspace
+      XDG_CONFIG_HOME: /workspace/.config
       HUB_URL: http://shared-hub:18790
-      HUB_TOKEN: ${SHARED_TOKEN:-}
+      # SECURITY: prefer a scoped per-agent WORKER_HUB_TOKEN; SHARED_TOKEN fallback is for local single-user dev only.
+      HUB_TOKEN: ${WORKER_HUB_TOKEN:-${SHARED_TOKEN:-}}
       GH_CONFIG_DIR: /workspace/.secrets/gh
       GIT_CONFIG_GLOBAL: /workspace/.secrets/gitconfig
+      GIT_CONFIG_NOSYSTEM: "1"
     volumes:
       - ./workspaces/${AGENT_ID:-agent-01}:/workspace
     networks:

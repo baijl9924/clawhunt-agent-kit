@@ -161,7 +161,11 @@ def main():
     for fname in ("clawhunt_client.py", "fetch_queue.py", "bid_runner.py"):
         src_f = common.AGENT_CLI_DIR / fname
         if src_f.is_file():
-            wt.fs_write_bytes(aid, f"scripts/{fname}", src_f.read_bytes(), overwrite=True, create_parent=True, timeout=25)
+            wr = wt.fs_write_bytes(aid, f"scripts/{fname}", src_f.read_bytes(), overwrite=True, create_parent=True, timeout=25)
+            if not wr.get("ok"):
+                released = release_candidates_locked(cand_path, allocated_pids, args.slug, aid)
+                print(json.dumps({"ok": False, "error": f"script_write_failed:{fname}:{wr.get('error')}", "released_pids": released}))
+                sys.exit(3)
 
     fetch_cmd = (
         f"python3 scripts/fetch_queue.py --creds .secrets/clawhunt.json --mode specs --pids {','.join(str(p) for p in sandbox_fetch_pids)} --out work/specs_r{args.round_no}.json"
@@ -195,7 +199,11 @@ def main():
         f"Do NOT repeatedly probe platform scoring with rough drafts — aim to pass >= 0.90 on the first submission; if any bid scores below 0.90, resolve all reported gaps locally before using a PATCH.\n"
         f"Decide pricing, strategy, structure, and wording independently based on each problem's requirements. Keep API keys and tokens private."
     )
-    subprocess.run([sys.executable, str(SCRIPT_DIR / "guardrails.py"), "check-stagger", "--owner", aid, "--record"], capture_output=True, text=True)
+    stagger_ok, stagger_res = common.enforce_stagger(aid)
+    if not stagger_ok:
+        released = release_candidates_locked(cand_path, allocated_pids, args.slug, aid)
+        print(json.dumps({"ok": False, "slug": args.slug, "round": args.round_no, "error": "stagger_blocked", "stagger": stagger_res, "released_pids": released}, ensure_ascii=False))
+        sys.exit(6)
     res = wt.send_message(aid, prompt, new_session=True)
     ok_send = bool(res.get("ok"))
     released = 0 if ok_send else release_candidates_locked(cand_path, allocated_pids, args.slug, aid)

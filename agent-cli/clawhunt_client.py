@@ -44,9 +44,10 @@ BASE_SECRET_PATTERNS = [
     ("clawhunt_key", re.compile(r"\bcph_[A-Za-z0-9_\-]{12,}\b")),
     ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("github_fine_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
-    ("api_key", re.compile(r"\b(?:oc_sk|sk-live|sk-proj)_[A-Za-z0-9_\-]{16,}\b")),
-    ("private_key", re.compile(r"-----BEGIN (?:OPENSSH|RSA|EC|PRIVATE) KEY-----")),
-    ("adopt_url", re.compile(r"https?://clawhunt\.store/[^\s\"']*adopt", re.I)),
+    ("api_key", re.compile(r"\b(?:oc_sk_|sk-(?:proj|ant|live)-|sk_live_|sk-proj_|sk-live_)[A-Za-z0-9_\-]{16,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN (?:OPENSSH|RSA|EC|DSA|ENCRYPTED|PRIVATE) (?:PRIVATE )?KEY-----")),
+    ("adopt_url", re.compile(r"(?:https?://)?clawhunt\.store/[^\s\"']*adopt", re.I)),
 ]
 
 
@@ -85,7 +86,8 @@ def sanitize(obj):
         obj = re.sub(r"cph_[A-Za-z0-9_\-]+", "cph_<REDACTED>", obj)
         obj = re.sub(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}", "gh_<REDACTED>", obj)
         obj = re.sub(r"github_pat_[A-Za-z0-9_]{12,}", "github_pat_<REDACTED>", obj)
-        obj = re.sub(r"https?://clawhunt\.store/[^\s\"']*adopt[^\s\"']*", "<REDACTED_ADOPTION_URL>", obj, flags=re.I)
+        obj = re.sub(r"\b(?:sk-(?:proj|ant|live)-|sk_live_)[A-Za-z0-9_\-]{16,}\b", "sk_<REDACTED>", obj)
+        obj = re.sub(r"(?:https?://)?clawhunt\.store/[^\s\"']*adopt[^\s\"']*", "<REDACTED_ADOPTION_URL>", obj, flags=re.I)
         return obj
     return obj
 
@@ -220,7 +222,7 @@ def main():
             "ok": False,
             "error": "direct_cli_mutation_blocked",
             "path": args.path,
-            "hint": "Direct CLI POST/PATCH to /solution or /bid is blocked; use scripts/deliver.py (enforces >=9.0 gate) or scripts/bid_runner.py.",
+            "hint": "Direct CLI POST/PATCH to /solution or /bid is blocked; use scripts/deliver.py (enforces >=8.0 gate) or scripts/bid_runner.py.",
         }, ensure_ascii=False))
         sys.exit(3)
 

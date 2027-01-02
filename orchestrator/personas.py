@@ -72,7 +72,17 @@ def main():
 
     if args.cmd == "sync":
         listing = wt.list_workers()
-        workers = listing.get("muses") or listing.get("workers") or []
+        raw_workers = list(listing.get("workers") or []) + list(listing.get("muses") or [])
+        workers = []
+        seen_aids = set()
+        for m in raw_workers:
+            if not isinstance(m, dict):
+                continue
+            aid = str(m.get("accountId") or "").strip()
+            if not aid or aid in seen_aids:
+                continue
+            seen_aids.add(aid)
+            workers.append(m)
         with open(profiles_path, "a+", encoding="utf-8") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             f.seek(0)

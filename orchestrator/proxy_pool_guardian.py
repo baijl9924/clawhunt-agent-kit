@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -49,6 +50,11 @@ import common  # noqa: E402
 import worker_transport as muse_rpc  # noqa: E402
 
 PROXY_HUB_DIR = common.resolve_project_path(os.environ.get("PROXY_HUB_DIR") or (common.CONFIG_DIR / "proxy-hub"))
+PROXY_HUB_CONTAINER = os.environ.get("PROXY_HUB_CONTAINER", "clawhunt-proxy-hub")
+PROXY_HUB_HOST = os.environ.get("PROXY_HUB_HOST", PROXY_HUB_CONTAINER)
+PROXY_HUB_KNOWN_HOSTS = {PROXY_HUB_HOST, PROXY_HUB_CONTAINER, "proxy-hub", "clawhunt-proxy-hub"}
+MIHOMO_API_URL = os.environ.get("MIHOMO_API_URL", "http://127.0.0.1:9090").rstrip("/")
+MIHOMO_CONFIG_PATH_IN_CONTAINER = os.environ.get("MIHOMO_CONFIG_PATH_IN_CONTAINER", "/root/.config/mihomo/config.yaml")
 FEEDS_PATH = PROXY_HUB_DIR / "feeds.json"
 CONFIG_PATH = PROXY_HUB_DIR / "config.yaml"
 SLOTS_PATH = PROXY_HUB_DIR / "backup_slots.json"
@@ -79,6 +85,15 @@ DEFAULT_POLICY = {
     "min_healthy_unassigned_backups": 10,
     "refresh_trigger_healthy_below": 24,
     "max_per_24_subnet": 2,
+    "test_pool_chunk_size": 16,
+    "test_pool_chunk_delay_sec": 1.5,
+    "unassigned_primary_probe_interval_min": 30,
+    "quarantine_fail_streak": 20,
+    "quarantined_reprobe_interval_min": 360,
+    "quarantined_ports": [],
+    "rotation_circuit_window_hours": 6,
+    "rotation_circuit_max_count": 3,
+    "rotation_backoff_minutes": [30, 60, 180],
     "risky_countries": ["CN", "HK", "MO", "RU", "BY", "IR", "KP", "CU", "SY", "VE"],
     "feeds": [],
 }
@@ -123,6 +138,138 @@ def load_policy() -> dict:
         except Exception as e:
             log_line(f"WARN failed reading feeds.json: {e}")
     return pol
+
+
+def save_policy(pol: dict):
+    """Atomically persist feeds.json with strict 0600 permissions so subscription URLs are never world-readable."""
+    FEEDS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = FEEDS_PATH.with_suffix(".json.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(pol, ensure_ascii=False, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    tmp.replace(FEEDS_PATH)
+    os.chmod(FEEDS_PATH, 0o600)
+
+
+def _get_mihomo_secret() -> str:
+    """Resolve Mihomo external-controller secret from env or top-level config.yaml (never logged)."""
+    env_sec = (os.environ.get("MIHOMO_API_SECRET") or "").strip()
+    if env_sec:
+        return env_sec
+    if CONFIG_PATH.is_file():
+        try:
+            for line in CONFIG_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                m = re.match(r'^secret:\s*(.+?)\s*$', line)
+                if m:
+                    val = m.group(1).strip()
+                    if val and not val.startswith("#"):
+                        val = re.sub(r'\s+#.*$', '', val).strip().strip('"').strip("'")
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_api_host_port(api_url: str) -> tuple[str, int]:
+    m = re.match(r"^https?://([^/:]+)(?::(\d+))?", api_url.strip())
+    if not m:
+        return "127.0.0.1", 9090
+    return m.group(1), int(m.group(2) or 9090)
+
+
+def mihomo_api_request(
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: int = 15,
+) -> tuple[int, str]:
+    """Call Mihomo controller API directly via MIHOMO_API_URL, falling back to in-container loopback via docker exec."""
+    secret = _get_mihomo_secret()
+    payload_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+    url = f"{MIHOMO_API_URL}{path}"
+    headers = {}
+    if secret:
+        headers["Authorization"] = f"Bearer {secret}"
+    if payload_bytes is not None:
+        headers["Content-Type"] = "application/json"
+
+    try:
+        req = urllib.request.Request(url, data=payload_bytes, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=min(5, timeout)) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as he:
+        try:
+            err_body = he.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = str(he)
+        return int(he.code), err_body
+    except Exception:
+        pass
+
+    # Container-local loopback fallback (when 9090 is bound inside container only)
+    _, api_port = _parse_api_host_port(MIHOMO_API_URL)
+    hdr_lines = [
+        f"{method} {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{api_port}",
+        "Connection: close",
+    ]
+    if secret:
+        hdr_lines.append(f"Authorization: Bearer {secret}")
+    if payload_bytes is not None:
+        hdr_lines.append("Content-Type: application/json")
+        hdr_lines.append(f"Content-Length: {len(payload_bytes)}")
+    raw_req = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("utf-8") + (payload_bytes or b"")
+    try:
+        proc = subprocess.run(
+            ["docker", "exec", "-i", PROXY_HUB_CONTAINER, "nc", "127.0.0.1", str(api_port)],
+            input=raw_req,
+            capture_output=True,
+            timeout=timeout,
+        )
+        head_bytes, _, body_bytes = proc.stdout.partition(b"\r\n\r\n")
+        head = head_bytes.decode("utf-8", errors="replace")
+        m_st = re.match(r"HTTP/\d\.\d\s+(\d{3})", head)
+        if m_st:
+            if re.search(r"^transfer-encoding:\s*chunked\b", head, re.I | re.M):
+                out = bytearray()
+                pos = 0
+                n = len(body_bytes)
+                while pos < n:
+                    nl = body_bytes.find(b"\r\n", pos)
+                    if nl < 0:
+                        break
+                    sz_tok = body_bytes[pos:nl].split(b";", 1)[0].strip()
+                    if not sz_tok:
+                        break
+                    sz = int(sz_tok, 16)
+                    pos = nl + 2
+                    if sz == 0:
+                        break
+                    out.extend(body_bytes[pos : pos + sz])
+                    pos += sz + 2
+                resp_body = out.decode("utf-8", errors="replace")
+            else:
+                resp_body = body_bytes.decode("utf-8", errors="replace")
+            return int(m_st.group(1)), resp_body
+        return 0, (proc.stderr.decode("utf-8", errors="replace") or head)[:200]
+    except Exception as e:
+        return 0, str(e)
+
+
+def mihomo_hot_reload(timeout: int = 20) -> tuple[bool, str]:
+    """Zero-downtime Mihomo reload via PUT /configs?force=true without restarting the proxy container."""
+    code, body = mihomo_api_request(
+        "PUT",
+        "/configs?force=true",
+        body={"path": MIHOMO_CONFIG_PATH_IN_CONTAINER},
+        timeout=timeout,
+    )
+    if 200 <= code < 300:
+        return True, f"http_{code}"
+    return False, f"http_{code}: {scrub(body[:160])}"
 
 
 def load_state() -> dict:
@@ -212,7 +359,7 @@ def botark_snapshot(active_groups: list[str], timeout: int = 35) -> dict:
                     if isinstance(cfg, dict):
                         p = int(cfg.get("port") or 0)
                         host = cfg.get("host") or ""
-                        if p > 0 and (host in ("proxy-hub", "clawhunt-proxy-hub") or not host):
+                        if p > 0 and (host in PROXY_HUB_KNOWN_HOSTS or not host):
                             return aid, p
                 except Exception:
                     pass
@@ -281,7 +428,7 @@ def botark_snapshot(active_groups: list[str], timeout: int = 35) -> dict:
     try {{
       const gp = await window.electron.muse.getProxy(aid);
       const p = Number(gp?.port || 0);
-      if (p > 0 && (gp?.host === 'proxy-hub' || gp?.host === 'clawhunt-proxy-hub' || !gp?.host)) {{
+      if (p > 0 && ({json.dumps(sorted(PROXY_HUB_KNOWN_HOSTS))}.includes(gp?.host) || !gp?.host)) {{
         actualPortByAid[aid] = p;
         if (!actualOwnerByPort[p]) actualOwnerByPort[p] = aid;
       }}
@@ -304,13 +451,27 @@ def botark_snapshot(active_groups: list[str], timeout: int = 35) -> dict:
     return res
 
 
-def botark_test_pool(pool_ids: list[str], timeout: int = 90) -> dict:
+def botark_test_pool(
+    pool_ids: list[str],
+    timeout: int = 90,
+    chunk_size: int | None = None,
+    chunk_delay: float | None = None,
+) -> dict:
+    """Test proxy pool IDs in staggered chunks to prevent upstream gateway 429 storms."""
     if not pool_ids:
         return {}
-    out = muse_rpc.test_proxy_pool(pool_ids, timeout=timeout)
-    if isinstance(out, dict) and out.get("ok") and isinstance(out.get("results"), dict):
-        return out["results"]
-    return {}
+    csize = max(1, int(chunk_size if chunk_size is not None else os.environ.get("PROXY_TEST_CHUNK_SIZE", "16")))
+    cdelay = max(0.0, float(chunk_delay if chunk_delay is not None else os.environ.get("PROXY_TEST_CHUNK_DELAY_SEC", "1.5")))
+    merged: dict = {}
+    chunks = [pool_ids[i : i + csize] for i in range(0, len(pool_ids), csize)]
+    per_chunk_timeout = max(30, min(60, int(timeout)))
+    for idx, chunk in enumerate(chunks):
+        if idx > 0 and cdelay > 0:
+            time.sleep(cdelay)
+        out = muse_rpc.test_proxy_pool(chunk, timeout=per_chunk_timeout)
+        if isinstance(out, dict) and out.get("ok") and isinstance(out.get("results"), dict):
+            merged.update(out["results"])
+    return merged
 
 
 def botark_swap_account_proxy(aid: str, new_port: int, old_port: int | None, donor_aid: str | None = None) -> dict:
@@ -320,7 +481,7 @@ def botark_swap_account_proxy(aid: str, new_port: int, old_port: int | None, don
         if donor_aid and old_port:
             r_donor = muse_rpc.set_proxy(
                 donor_aid,
-                {"mode": "http", "host": "proxy-hub", "port": int(old_port)},
+                {"mode": "http", "host": PROXY_HUB_HOST, "port": int(old_port)},
                 disconnect_first=False,
                 timeout=20,
             )
@@ -328,7 +489,7 @@ def botark_swap_account_proxy(aid: str, new_port: int, old_port: int | None, don
                 return {"ok": False, "error": f"donor_set_proxy_failed: {r_donor}"}
         r_save = muse_rpc.set_proxy(
             aid,
-            {"mode": "http", "host": "proxy-hub", "port": int(new_port)},
+            {"mode": "http", "host": PROXY_HUB_HOST, "port": int(new_port)},
             disconnect_first=True,
             timeout=30,
         )
@@ -341,9 +502,9 @@ def botark_swap_account_proxy(aid: str, new_port: int, old_port: int | None, don
   try {{
     await window.electron.muse.disconnect({json.dumps(aid)}).catch(() => void 0);
     if ({json.dumps(donor_aid)} && {json.dumps(old_port)}) {{
-      await window.electron.muse.setProxy({json.dumps(donor_aid)}, {{ mode: 'http', host: 'proxy-hub', port: {int(old_port) if old_port else 0} }});
+      await window.electron.muse.setProxy({json.dumps(donor_aid)}, {{ mode: 'http', host: {json.dumps(PROXY_HUB_HOST)}, port: {int(old_port) if old_port else 0} }});
     }}
-    const saved = await window.electron.muse.setProxy({json.dumps(aid)}, {{ mode: 'http', host: 'proxy-hub', port: {int(new_port)} }});
+    const saved = await window.electron.muse.setProxy({json.dumps(aid)}, {{ mode: 'http', host: {json.dumps(PROXY_HUB_HOST)}, port: {int(new_port)} }});
     return {{ ok: Number(saved?.port) === {int(new_port)}, savedPort: saved?.port }};
   }} catch (e) {{
     return {{ ok: false, error: String(e) }};
@@ -394,6 +555,64 @@ def account_in_cooldown(state: dict, aid: str, cooldown_min: int) -> bool:
         return False
 
 
+def account_rotation_guard(state: dict, pol: dict, aid: str) -> tuple[bool, str | None]:
+    """Per-account rotation circuit breaker (max 3 auto-rotations per 6h) + exponential backoff (30m->60m->180m)."""
+    now_dt = now_utc()
+    window_h = float(pol.get("rotation_circuit_window_hours", 6))
+    max_cnt = int(pol.get("rotation_circuit_max_count", 3))
+    backoff_mins = [int(x) for x in (pol.get("rotation_backoff_minutes") or [30, 60, 180])]
+    base_cd = int(pol.get("account_cooldown_min", backoff_mins[0] if backoff_mins else 30))
+    cutoff = now_dt - timedelta(hours=window_h)
+
+    recent_times = []
+    for r in (state.get("rotations") or []):
+        if r.get("accountId") != aid or r.get("dryRun") or r.get("reason") == "manual_rotate":
+            continue
+        at_s = r.get("at")
+        if not at_s:
+            continue
+        try:
+            dt = datetime.fromisoformat(at_s)
+            if dt >= cutoff:
+                recent_times.append(dt)
+        except Exception:
+            continue
+
+    recent_cnt = len(recent_times)
+    if recent_cnt >= max_cnt:
+        return True, f"rotation_circuit_breaker({recent_cnt}/{max_cnt}_in_{int(window_h)}h)"
+
+    last_dt = max(recent_times) if recent_times else None
+    last_s = (state.get("account_last_rotation") or {}).get(aid)
+    if last_s:
+        try:
+            l_dt = datetime.fromisoformat(last_s)
+            if last_dt is None or l_dt > last_dt:
+                last_dt = l_dt
+        except Exception:
+            pass
+
+    if last_dt is not None:
+        if recent_cnt > 0 and backoff_mins:
+            req_cd = backoff_mins[min(recent_cnt - 1, len(backoff_mins) - 1)]
+        else:
+            req_cd = base_cd
+        elapsed_min = (now_dt - last_dt).total_seconds() / 60.0
+        if elapsed_min < req_cd:
+            return True, f"account_rotation_backoff({int(elapsed_min)}m/{req_cd}m,recent={recent_cnt})"
+
+    return False, None
+
+
+def is_port_quarantined(pol: dict, state: dict, port: int) -> bool:
+    explicit = {int(p) for p in (pol.get("quarantined_ports") or [])}
+    if int(port) in explicit:
+        return True
+    q_streak = int(pol.get("quarantine_fail_streak", 20))
+    ph = (state.get("port_health") or {}).get(str(port)) or {}
+    return int(ph.get("fail_streak", 0)) >= q_streak
+
+
 def load_slot_meta() -> dict[str, dict]:
     if not SLOTS_PATH.is_file():
         return {}
@@ -433,6 +652,11 @@ def pick_best_candidate_port(
     prim_meta = load_primary_meta()
     slot_meta = load_slot_meta()
     cat_rank = {"static_isp": 0, "residential": 1, "private_cloud": 2}
+    dead_groups_set = set(pol.get("dead_groups") or [])
+    dead_group_aids = {
+        aid for aid, a in (all_accs or {}).items()
+        if (a.get("group") or "") in dead_groups_set
+    }
 
     # Tier 0: Unassigned verified-healthy primary US static-ISP / residential hot-spare ports
     tier0 = []
@@ -442,11 +666,16 @@ def pick_best_candidate_port(
             continue
         if it.get("assignedAccountId"):
             continue
-        if p in exclude_ports or port_in_cooldown(state, p):
+        if p in exclude_ports or port_in_cooldown(state, p) or is_port_quarantined(pol, state, p):
             continue
         tr = test_map.get(it["id"]) or {}
         if tr.get("ok"):
-            cr = cat_rank.get((prim_meta.get(str(p)) or {}).get("cat"), 3)
+            pm = prim_meta.get(str(p)) or {}
+            node_lbl = str(pm.get("node") or "").lower()
+            if "oxylabs" in node_lbl or "动态" in node_lbl:
+                cr = 2
+            else:
+                cr = cat_rank.get(pm.get("cat"), 3)
             tier0.append((cr, tr.get("latencyMs") or 9999, p, it))
     if tier0:
         tier0.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -460,7 +689,7 @@ def pick_best_candidate_port(
             continue
         if it.get("assignedAccountId"):
             continue
-        if p in exclude_ports or port_in_cooldown(state, p):
+        if p in exclude_ports or port_in_cooldown(state, p) or is_port_quarantined(pol, state, p):
             continue
         tr = test_map.get(it["id"]) or {}
         if tr.get("ok"):
@@ -476,7 +705,7 @@ def pick_best_candidate_port(
         p = it["port"]
         if it.get("assignedAccountId"):
             continue
-        if p in exclude_ports or port_in_cooldown(state, p):
+        if p in exclude_ports or port_in_cooldown(state, p) or is_port_quarantined(pol, state, p):
             continue
         tr = test_map.get(it["id"]) or {}
         if tr.get("ok"):
@@ -485,7 +714,7 @@ def pick_best_candidate_port(
         tier2.sort(key=lambda x: (x[0], x[1]))
         return tier2[0][2], None
 
-    # Tier 3: Dormant/offline non-active reserve account's verified-healthy port (swap cleanly)
+    # Tier 3: Dormant/offline non-active reserve account's verified-healthy port (reclaim dead-group ports first)
     tier3 = []
     for it in pool_items:
         p = it["port"]
@@ -495,14 +724,15 @@ def pick_best_candidate_port(
         d_acc = all_accs.get(donor) or {}
         if d_acc.get("status") in ("online", "busy"):
             continue
-        if p in exclude_ports or port_in_cooldown(state, p):
+        if p in exclude_ports or port_in_cooldown(state, p) or is_port_quarantined(pol, state, p):
             continue
         tr = test_map.get(it["id"]) or {}
         if tr.get("ok"):
-            tier3.append((tr.get("latencyMs") or 9999, p, it, donor))
+            dead_prio = 0 if donor in dead_group_aids else 1
+            tier3.append((dead_prio, tr.get("latencyMs") or 9999, p, it, donor))
     if tier3:
-        tier3.sort(key=lambda x: (x[0], x[1]))
-        return tier3[0][2], tier3[0][3]
+        tier3.sort(key=lambda x: (x[0], x[1], x[2]))
+        return tier3[0][3], tier3[0][4]
 
     return None, None
 
@@ -882,11 +1112,9 @@ def detect_active_ip_collisions(active_accs: list[dict], by_aid_item: dict) -> d
     among active Muse accounts (strictly read-only, zero disruption)."""
     m_proxies = {}
     try:
-        raw = subprocess.check_output(
-            ["docker", "exec", os.environ.get("PROXY_HUB_CONTAINER", "clawhunt-proxy-hub"), "wget", "-qO-", "http://127.0.0.1:9090/proxies"],
-            text=True, timeout=10, stderr=subprocess.DEVNULL,
-        )
-        m_proxies = json.loads(raw).get("proxies", {})
+        code, raw = mihomo_api_request("GET", "/proxies", timeout=10)
+        if 200 <= code < 300 and raw:
+            m_proxies = json.loads(raw).get("proxies", {})
     except Exception:
         pass
 
@@ -960,11 +1188,68 @@ def cmd_patrol(args):
     backup_items = [it for it in pool_items if bmin <= it["port"] <= bmax]
     active_items = [by_aid_item[a["accountId"]] for a in active_accs if a["accountId"] in by_aid_item]
 
-    # Test active accounts' proxies + unassigned primary hot spares + backup pool ports in ONE batched call
-    test_ids = sorted({it["id"] for it in (active_items + primary_unassigned_items + backup_items)})
-    test_map = botark_test_pool(test_ids, timeout=120)
+    # Throttle unassigned primary spare probes & quarantine chronically dead primary ports
+    # to eliminate upstream gateway 429 storms while always live-probing active accounts.
+    now_dt = now_utc()
+    ph = state.setdefault("port_health", {})
+    chunk_size = int(pol.get("test_pool_chunk_size", 16))
+    chunk_delay = float(pol.get("test_pool_chunk_delay_sec", 1.5))
+    spare_interval_min = int(pol.get("unassigned_primary_probe_interval_min", 30))
+    quarantine_streak = int(pol.get("quarantine_fail_streak", 20))
+    quarantine_reprobe_min = int(pol.get("quarantined_reprobe_interval_min", 360))
+    explicit_quarantined = {int(p) for p in (pol.get("quarantined_ports") or [])}
 
-    # Also run lightweight live Meta account liveness probe on active Wave1/Wave2 accounts
+    primary_unassigned_to_probe = []
+    cached_spare_results = {}
+    quarantined_skipped = []
+    throttled_spares = 0
+
+    for it in primary_unassigned_items:
+        p = it["port"]
+        prev = ph.get(str(p)) or {}
+        prev_streak = int(prev.get("fail_streak", 0))
+        age_min = float("inf")
+        if prev.get("checked_at"):
+            try:
+                age_min = (now_dt - datetime.fromisoformat(prev["checked_at"])).total_seconds() / 60.0
+            except Exception:
+                age_min = float("inf")
+
+        if p in explicit_quarantined or prev_streak >= quarantine_streak:
+            prev["quarantined"] = True
+            if age_min >= quarantine_reprobe_min:
+                primary_unassigned_to_probe.append(it)
+            else:
+                quarantined_skipped.append(p)
+                cached_spare_results[it["id"]] = {
+                    "ok": False,
+                    "error": prev.get("error") or "quarantined",
+                    "cached": True,
+                }
+        elif prev.get("checked_at") is not None and age_min < spare_interval_min:
+            throttled_spares += 1
+            cached_spare_results[it["id"]] = {
+                "ok": bool(prev.get("ok")),
+                "latencyMs": prev.get("latency_ms"),
+                "error": prev.get("error"),
+                "cached": True,
+            }
+        else:
+            primary_unassigned_to_probe.append(it)
+
+    # Order probes to space out primary gateway traffic: active -> backup -> due primary spares
+    ordered_probe_items = []
+    seen_probe_ids = set()
+    for it in (active_items + backup_items + primary_unassigned_to_probe):
+        if it["id"] not in seen_probe_ids:
+            seen_probe_ids.add(it["id"])
+            ordered_probe_items.append(it)
+
+    test_ids = [it["id"] for it in ordered_probe_items]
+    test_map = dict(cached_spare_results)
+    test_map.update(botark_test_pool(test_ids, timeout=120, chunk_size=chunk_size, chunk_delay=chunk_delay))
+
+    # Also run lightweight live Meta account liveness probe on active accounts
     active_groups_set = set(pol["active_groups"])
     active_probe_targets = [
         {
@@ -991,12 +1276,12 @@ def cmd_patrol(args):
         log_line(f"WARN active account liveness probe failed (continuing proxy patrol): {scrub(str(e))}")
     probed_by_aid = (acct_eval or {}).get("probed_by_aid") or {}
 
-    ph = state.setdefault("port_health", {})
-    for it in (active_items + primary_unassigned_items + backup_items):
+    for it in ordered_probe_items:
         p = str(it["port"])
         tr = test_map.get(it["id"]) or {}
         prev = ph.get(p) or {"fail_streak": 0}
         ok = bool(tr.get("ok"))
+        new_streak = 0 if ok else int(prev.get("fail_streak", 0)) + 1
         ph[p] = {
             "id": it["id"],
             "port": it["port"],
@@ -1004,25 +1289,24 @@ def cmd_patrol(args):
             "ok": ok,
             "latency_ms": tr.get("latencyMs"),
             "error": tr.get("error"),
-            "fail_streak": 0 if ok else int(prev.get("fail_streak", 0)) + 1,
+            "fail_streak": new_streak,
+            "quarantined": (not it.get("assignedAccountId") and pmin <= it["port"] <= pmax and (it["port"] in explicit_quarantined or new_streak >= quarantine_streak)),
             "checked_at": iso_now(),
         }
 
     # Prune expired cooldowns
-    now_dt = now_utc()
     state["port_cooldowns"] = {
         k: v for k, v in (state.get("port_cooldowns") or {}).items()
         if datetime.fromisoformat(v) > now_dt
     }
 
-    # Evaluate active Muse accounts for surgical auto-rotation
+    # Evaluate active accounts for surgical auto-rotation
     used_new_ports = set()
     rotated = []
     logged_out_alerts = []
     dead_account_alerts = []
     skipped = []
     consec_thresh = int(pol.get("consecutive_fails_to_rotate", 2))
-    acc_cd_min = int(pol.get("account_cooldown_min", 30))
     port_cd_min = int(pol.get("port_cooldown_min", 180))
 
     for acc in active_accs:
@@ -1070,14 +1354,46 @@ def cmd_patrol(args):
         if acc["typing"] and reason != "lease_isolation_cooldown":
             skipped.append({"accountId": aid, "reason": "typing_in_progress"})
             continue
-        if account_in_cooldown(state, aid, acc_cd_min):
-            skipped.append({"accountId": aid, "reason": "account_rotation_cooldown"})
+        blocked, block_reason = account_rotation_guard(state, pol, aid)
+        if blocked:
+            if block_reason and block_reason.startswith("rotation_circuit_breaker"):
+                log_line(f"WARN CIRCUIT BREAKER blocked rotation for {aid} ({acc['name']}): {block_reason} (trigger={reason})")
+            skipped.append({"accountId": aid, "reason": block_reason or "account_rotation_cooldown"})
             continue
 
-        cand_it, donor = pick_best_candidate_port(
-            pol, state, pool_items, test_map, all_accs, active_aids,
-            exclude_ports=used_new_ports | ({cur_port} if cur_port else set()),
-        )
+        # Pick candidate and live-verify on demand if it came from throttled cache
+        cand_it, donor = None, None
+        local_excl = used_new_ports | ({cur_port} if cur_port else set())
+        for _attempt in range(5):
+            cand_it, donor = pick_best_candidate_port(
+                pol, state, pool_items, test_map, all_accs, active_aids,
+                exclude_ports=local_excl,
+            )
+            if not cand_it:
+                break
+            if (test_map.get(cand_it["id"]) or {}).get("cached") and not args.dry_run:
+                live_chk = botark_test_pool([cand_it["id"]], timeout=30, chunk_size=1, chunk_delay=0.0)
+                tr_live = live_chk.get(cand_it["id"]) or {}
+                test_map[cand_it["id"]] = tr_live
+                p_key = str(cand_it["port"])
+                prev_c = ph.get(p_key) or {"fail_streak": 0}
+                ok_live = bool(tr_live.get("ok"))
+                ph[p_key] = {
+                    "id": cand_it["id"],
+                    "port": cand_it["port"],
+                    "assigned": cand_it.get("assignedAccountId"),
+                    "ok": ok_live,
+                    "latency_ms": tr_live.get("latencyMs"),
+                    "error": tr_live.get("error"),
+                    "fail_streak": 0 if ok_live else int(prev_c.get("fail_streak", 0)) + 1,
+                    "checked_at": iso_now(),
+                }
+                if not ok_live:
+                    local_excl.add(cand_it["port"])
+                    cand_it, donor = None, None
+                    continue
+            break
+
         if not cand_it:
             log_line(f"WARN no healthy candidate proxy left for {aid} ({reason})")
             skipped.append({"accountId": aid, "reason": "no_healthy_backup"})
@@ -1102,6 +1418,8 @@ def cmd_patrol(args):
             }
             state.setdefault("rotations", []).append(ev)
             rotated.append(ev)
+            # Incremental save after EACH rotation so a mid-loop error never loses cooldowns/history
+            save_state(state, merge_keys=("port_cooldowns", "account_last_rotation", "rotations"))
             log_line(f"ROTATED {aid} ({acc['name']}): {cur_port} -> {new_port} reason={reason} wake={sw.get('wakeStatus')}")
         else:
             log_line(f"ERROR rotate failed for {aid}: {sw.get('error')}")
@@ -1177,7 +1495,8 @@ def cmd_patrol(args):
         f"PATROL OK: active={active_online}/{len(active_accs)} online "
         f"(acct_alive={active_acct_alive}/{len(active_accs)}, acct_dead={len(dead_account_alerts)}, ip_col={ip_col['collision_count']}), "
         f"active_px_ok={summary['active_proxies_ok']}/{len(active_items)}, "
-        f"prim_spare_ok={primary_unassigned_ok}/{len(primary_unassigned_items)}, "
+        f"prim_spare_ok={primary_unassigned_ok}/{len(primary_unassigned_items)} "
+        f"(probed={len(primary_unassigned_to_probe)}, cached={throttled_spares}, quar={len(quarantined_skipped)}), "
         f"backup_ok={backup_healthy_total}/{len(backup_items)} (unassigned_ok={healthy_unassigned}), "
         f"rotated={len(rotated)}, logged_out={len(logged_out_alerts)}"
     )
@@ -1393,14 +1712,25 @@ def cmd_refresh_backup(args):
 
     snap = botark_snapshot(pol["active_groups"])
     bmin, bmax = int(pol["backup_port_min"]), int(pol["backup_port_max"])
+    chunk_size = int(pol.get("test_pool_chunk_size", 16))
+    chunk_delay = float(pol.get("test_pool_chunk_delay_sec", 1.5))
+    dead_groups_set = set(pol.get("dead_groups") or [])
+    dead_group_aids = {
+        aid for aid, a in (snap.get("allAccountsById") or {}).items()
+        if (a.get("group") or "") in dead_groups_set
+    }
     backup_items = [it for it in snap["poolItems"] if bmin <= it["port"] <= bmax]
-    test_map = botark_test_pool([it["id"] for it in backup_items], timeout=90)
+    test_map = botark_test_pool([it["id"] for it in backup_items], timeout=90, chunk_size=chunk_size, chunk_delay=chunk_delay)
 
     healthy_cnt = sum(1 for it in backup_items if (test_map.get(it["id"]) or {}).get("ok"))
-    in_use_ports = {it["port"] for it in backup_items if it.get("assignedAccountId")}
+    in_use_ports = {
+        it["port"] for it in backup_items
+        if it.get("assignedAccountId") and it.get("assignedAccountId") not in dead_group_aids
+    }
     dead_unassigned_ports = sorted(
         it["port"] for it in backup_items
-        if not it.get("assignedAccountId") and not (test_map.get(it["id"]) or {}).get("ok")
+        if (not it.get("assignedAccountId") or it.get("assignedAccountId") in dead_group_aids)
+        and not (test_map.get(it["id"]) or {}).get("ok")
     )
     # Also include any missing slots in bmin..bmax
     existing_ports = {it["port"] for it in backup_items}
@@ -1478,9 +1808,15 @@ def cmd_refresh_backup(args):
         raise RuntimeError(f"Missing {SLOTS_PATH}; initialize backup slots first")
     slots = json.loads(SLOTS_PATH.read_text(encoding="utf-8"))
 
-    # Collect IPs & /24 subnets of KEPT (healthy or in-use) backup slots so replacements never duplicate them
+    # Collect IPs & /24 subnets of primary manifest + KEPT backup slots so replacements never duplicate them
     kept_ips = set()
     subnet_cnt = {}
+    for pm in load_primary_meta().values():
+        pip = pm.get("ip")
+        if pip:
+            kept_ips.add(pip)
+            sub24 = ".".join(pip.split(".")[:3])
+            subnet_cnt[sub24] = subnet_cnt.get(sub24, 0) + 1
     for p_str, sl in slots.items():
         if int(p_str) in slots_to_replace:
             continue
@@ -1584,7 +1920,7 @@ def cmd_refresh_backup(args):
     finally:
         shutil.rmtree(td, ignore_errors=True)
 
-    # Atomic backup + swap
+    # Backup + in-place write (preserving inode for single-file Docker bind mount)
     bak = PROXY_HUB_DIR / "config.yaml.bak-guardian-last"
     shutil.copy2(CONFIG_PATH, bak)
     os.chmod(bak, 0o600)
@@ -1600,17 +1936,25 @@ def cmd_refresh_backup(args):
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(MANIFEST_PATH, 0o600)
 
-    subprocess.run(["docker", "restart", os.environ.get("PROXY_HUB_CONTAINER", "clawhunt-proxy-hub")], check=True, timeout=30)
-    time.sleep(2.5)
+    ok_reload, reload_detail = mihomo_hot_reload(timeout=20)
+    reload_mode = "hot_reload"
+    if ok_reload:
+        log_line(f"Mihomo hot-reload OK ({reload_detail}); 0 container restart")
+        time.sleep(1.5)
+    else:
+        reload_mode = "docker_restart"
+        log_line(f"WARN Mihomo hot-reload failed ({reload_detail}); falling back to docker restart {PROXY_HUB_CONTAINER}")
+        subprocess.run(["docker", "restart", PROXY_HUB_CONTAINER], check=True, timeout=30)
+        time.sleep(2.5)
 
     # Ensure only newly populated backup ports exist in BotArk pool and re-test all backup ports
-    import_urls = [f"http://proxy-hub:{p}" for p in sorted(set(missing_ports) & set(replaced_ports))]
+    import_urls = [f"http://{PROXY_HUB_HOST}:{p}" for p in sorted(set(missing_ports) & set(replaced_ports))]
     if import_urls:
         muse_rpc.import_proxy_pool("\n".join(import_urls), default_mode="http", timeout=20)
 
     snap2 = botark_snapshot(pol["active_groups"])
     b2 = [it for it in snap2["poolItems"] if bmin <= it["port"] <= bmax]
-    t2 = botark_test_pool([it["id"] for it in b2], timeout=90)
+    t2 = botark_test_pool([it["id"] for it in b2], timeout=90, chunk_size=chunk_size, chunk_delay=chunk_delay)
     ok2 = sum(1 for it in b2 if (t2.get(it["id"]) or {}).get("ok"))
 
     # Clear cooldown on freshly replaced ports
@@ -1618,12 +1962,12 @@ def cmd_refresh_backup(args):
         state.get("port_cooldowns", {}).pop(str(p), None)
 
     state["last_refresh"] = {
-        "at": iso_now(), "action": "replaced",
+        "at": iso_now(), "action": "replaced", "reload_mode": reload_mode,
         "replaced_count": len(replaced_ports), "replaced_ports": replaced_ports,
         "post_healthy": ok2, "total": len(b2),
     }
     save_state(state, merge_keys=("last_refresh", "port_cooldowns"))
-    log_line(f"REFRESH DONE: replaced {len(replaced_ports)} slot(s) {replaced_ports}; post-refresh healthy={ok2}/{len(b2)}")
+    log_line(f"REFRESH DONE ({reload_mode}): replaced {len(replaced_ports)} slot(s) {replaced_ports}; post-refresh healthy={ok2}/{len(b2)}")
 
 
 def cmd_rotate(args):
@@ -1648,8 +1992,11 @@ def cmd_rotate(args):
         sys.exit(1)
 
     pool_items = snap["poolItems"]
-    cur_it = next((it for it in pool_items if it.get("assignedAccountId") == aid), None)
-    cur_port = cur_it["port"] if cur_it else None
+    actual_port_by_aid = snap.get("actualPortByAid") or {}
+    cur_port = actual_port_by_aid.get(aid)
+    if not cur_port:
+        cur_it = next((it for it in pool_items if it.get("assignedAccountId") == aid), None)
+        cur_port = cur_it["port"] if cur_it else None
 
     if args.port:
         cand_it = next((it for it in pool_items if it["port"] == args.port), None)
@@ -1663,15 +2010,32 @@ def cmd_rotate(args):
     else:
         pmin, pmax = int(pol["primary_port_min"]), int(pol["primary_port_max"])
         bmin, bmax = int(pol["backup_port_min"]), int(pol["backup_port_max"])
-        test_ids = [
+        chunk_size = int(pol.get("test_pool_chunk_size", 16))
+        chunk_delay = float(pol.get("test_pool_chunk_delay_sec", 1.5))
+        prim_test_ids = [
             it["id"] for it in pool_items
-            if not it.get("assignedAccountId") and (pmin <= it["port"] <= pmax or bmin <= it["port"] <= bmax)
+            if not it.get("assignedAccountId")
+            and pmin <= it["port"] <= pmax
+            and not is_port_quarantined(pol, state, it["port"])
+            and not port_in_cooldown(state, it["port"])
         ]
-        test_map = botark_test_pool(test_ids, timeout=120)
+        test_map = botark_test_pool(prim_test_ids, timeout=90, chunk_size=chunk_size, chunk_delay=chunk_delay)
         cand_it, donor = pick_best_candidate_port(
             pol, state, pool_items, test_map, all_accs, active_aids,
             exclude_ports={cur_port} if cur_port else set(),
         )
+        if not cand_it:
+            back_test_ids = [
+                it["id"] for it in pool_items
+                if not it.get("assignedAccountId")
+                and bmin <= it["port"] <= bmax
+                and not port_in_cooldown(state, it["port"])
+            ]
+            test_map.update(botark_test_pool(back_test_ids, timeout=120, chunk_size=chunk_size, chunk_delay=chunk_delay))
+            cand_it, donor = pick_best_candidate_port(
+                pol, state, pool_items, test_map, all_accs, active_aids,
+                exclude_ports={cur_port} if cur_port else set(),
+            )
         if not cand_it:
             print(json.dumps({"ok": False, "error": "no_healthy_unassigned_backup_port"}))
             sys.exit(4)
@@ -1683,7 +2047,7 @@ def cmd_rotate(args):
         state.setdefault("account_last_rotation", {})[aid] = iso_now()
         ev = {"at": iso_now(), "accountId": aid, "name": all_accs[aid]["name"], "oldPort": cur_port, "newPort": cand_it["port"], "donor": donor, "reason": "manual_rotate", "wakeStatus": sw.get("wakeStatus")}
         state.setdefault("rotations", []).append(ev)
-        save_state(state)
+        save_state(state, merge_keys=("port_cooldowns", "account_last_rotation", "rotations"))
         print(json.dumps({"ok": True, **ev}, ensure_ascii=False, indent=2))
     else:
         print(json.dumps({"ok": False, "error": sw.get("error")}, ensure_ascii=False, indent=2))
@@ -1889,8 +2253,7 @@ def cmd_add_feed(args):
     if args.exclude_regex:
         entry["exclude_name_regex"] = args.exclude_regex
     feeds.append(entry)
-    FEEDS_PATH.write_text(json.dumps(pol, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(FEEDS_PATH, 0o600)
+    save_policy(pol)
     print(json.dumps({"ok": True, "added": True, "label": args.label, "priority": int(args.priority), "total_feeds": len(feeds)}))
 
 

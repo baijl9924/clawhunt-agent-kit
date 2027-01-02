@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --strict-unknown)
-      LICENSE_EXTRA_ARGS=(--strict-unknown)
+      LICENSE_EXTRA_ARGS+=(--strict-unknown)
       shift
       ;;
     *)
@@ -41,11 +41,14 @@ echo "=== [1/4] License, Secret, and PII Compliance Scan ==="
 python3 "${SCRIPT_DIR}/check_licenses.py" "${TARGET_ABS}" \
   --spdx-out "${TARGET_ABS}/audit/spdx_inventory.json" \
   --report-out "${TARGET_ABS}/compliance_scan.txt" \
+  --fail-on-weak-copyleft \
   "${LICENSE_EXTRA_ARGS[@]}"
 
 if [[ -f "${TARGET_ABS}/milestones/DAG.json" ]]; then
   echo "=== [2/4] Milestone DAG, Checkpoints, and Trace Validation ==="
   python3 "${SCRIPT_DIR}/verify_milestones.py" "${TARGET_ABS}" \
+    --require-all-milestones-traced \
+    --require-real-telemetry \
     "${REPLAY_ARGS[@]}" \
     --report-out "${TARGET_ABS}/audit/milestones_report.json" >/dev/null
   echo "Milestones verification: PASS"

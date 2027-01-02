@@ -160,7 +160,7 @@ def main():
     })
 
     out_str = json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
-    if re.search(r"cph_[A-Za-z0-9_\-]{8,}|gh[pousr]_[A-Za-z0-9_]{10,}|adopt", out_str, re.I):
+    if re.search(r"cph_[A-Za-z0-9_\-]{8,}|gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|adoption_url|adoption_token|/adopt\b", out_str, re.I):
         sys.stderr.write("REFUSE: secret pattern detected in receipt!\n")
         sys.exit(2)
 

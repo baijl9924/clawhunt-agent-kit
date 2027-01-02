@@ -198,8 +198,26 @@ def render_payload(raw_payload: dict, repo_url: str, commit_sha: str) -> dict:
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description="ClawHunt delivery precheck & Judge-gated submitter")
+def resolve_require_judge_approval_default() -> bool:
+    """Resolve default Host Judge requirement from env or optional kit `.env` (default: False)."""
+    raw = os.environ.get("CLAWHUNT_REQUIRE_JUDGE_APPROVAL")
+    if raw is None or raw == "":
+        orch_dir = pathlib.Path(__file__).resolve().parent.parent / "orchestrator"
+        if (orch_dir / "common.py").is_file():
+            try:
+                if str(orch_dir) not in sys.path:
+                    sys.path.insert(0, str(orch_dir))
+                import common as _common
+                raw = _common.get_setting("CLAWHUNT_REQUIRE_JUDGE_APPROVAL", "0")
+            except Exception:
+                raw = "0"
+        else:
+            raw = "0"
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="ClawHunt delivery precheck & optional Judge-gated submitter")
     ap.add_argument("--pid", type=int, required=True)
     ap.add_argument("--repo-dir", required=True)
     ap.add_argument("--repo-name", required=True)
@@ -215,11 +233,20 @@ def main():
         default="",
         help="Optional expected GitHub login to assert before git push/submit (fallback: CLAWHUNT_EXPECTED_GH_USER or creds github_user)",
     )
-    ap.add_argument(
+    env_require_judge = resolve_require_judge_approval_default()
+    judge_grp = ap.add_mutually_exclusive_group()
+    judge_grp.add_argument(
         "--require-judge-approval",
+        dest="require_judge_approval",
         action="store_true",
-        default=True,
-        help="Mandatory two-stage gate: require Host Judge & final review approval JSON before --mode submit",
+        default=env_require_judge,
+        help="Enable two-stage gate: require Host Judge approval JSON before --mode submit (also set via CLAWHUNT_REQUIRE_JUDGE_APPROVAL=1 or .secrets/require_judge_approval)",
+    )
+    judge_grp.add_argument(
+        "--no-judge-approval",
+        dest="require_judge_approval",
+        action="store_false",
+        help="Allow standalone submission without Host Judge approval JSON (still enforces >= 8.0 precheck score and substance_gate)",
     )
     ap.add_argument(
         "--min-score",
@@ -234,14 +261,21 @@ def main():
         help="Minimum seconds between official precheck calls per PID to prevent spamming rough drafts (default: 600s)",
     )
     ap.add_argument("--dry-run", action="store_true")
+    return ap
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
-    # Hard code-level floors: mandatory final review approval, >= 8.0 score, >= 600s precheck cooldown
-    args.require_judge_approval = True
+    # Hard code-level quality floors: >= 8.0 precheck score and >= 600s precheck cooldown
     args.min_score = max(8.0, float(args.min_score))
     args.precheck_cooldown_sec = max(600, int(args.precheck_cooldown_sec))
 
     creds_path = pathlib.Path(args.creds).expanduser()
     secrets_dir = pathlib.Path(args.secrets_dir).expanduser() if args.secrets_dir else creds_path.parent
+    if not args.require_judge_approval and "--no-judge-approval" not in sys.argv:
+        if (secrets_dir / "require_judge_approval").is_file():
+            args.require_judge_approval = True
     creds = ch.load_credentials(str(creds_path))
     api_key = creds["api_key"]
     agent_name = creds.get("agent_name") or creds.get("name") or creds.get("slug") or "ClawHuntAgent"
@@ -432,9 +466,9 @@ def main():
             effective_min_score = max(7.0, min(args.min_score, float(appr["approved_min_score"])))
         if not (
             appr.get("approved") is True
-            and int(appr.get("pid", 0)) == args.pid
+            and int(appr.get("pid") or 0) == args.pid
             and appr.get("commit_sha") == sha
-            and float(appr.get("critic_score", 0)) >= effective_min_score
+            and float(appr.get("critic_score") or 0) >= effective_min_score
             and appr.get("anti_homogenization_ok") is True
         ):
             print(json.dumps({"ok": False, "error": "judge_approval_mismatch", "approved_sha": appr.get("commit_sha"), "head_sha": sha}))

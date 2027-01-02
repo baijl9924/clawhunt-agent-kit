@@ -807,6 +807,361 @@ class TestDeliveryGates(unittest.TestCase):
             self.assertIn("uniform", joined)
 
 
+class TestHardenedRegressions(unittest.TestCase):
+    def test_pyproject_dependencies_and_lockfiles_copyleft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "pyproject.toml",
+                '[project]\nname = "demo-py"\nversion = "1.0.0"\nlicense = "MIT"\n'
+                'dependencies = ["fastapi>=0.115", "PyMuPDF>=1.24.0"]\n'
+                '[project.optional-dependencies]\ndev = ["paramiko>=3.4"]\n',
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertEqual(inv["status"], "FAIL")
+            blocked_names = {v["name"].lower() for v in inv["license_violations"]}
+            self.assertIn("pymupdf", blocked_names)
+            weak_names = {w["name"].lower() for w in inv["weak_copyleft_warnings"]}
+            self.assertIn("paramiko", weak_names)
+
+        # Poetry + uv.lock coverage
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "pyproject.toml",
+                '[tool.poetry]\nname = "poetry-demo"\nversion = "0.1.0"\nlicense = "MIT"\n'
+                '[tool.poetry.dependencies]\npython = "^3.11"\nmysqlclient = "^2.2"\n',
+            )
+            _write_text(
+                root / "uv.lock",
+                'version = 1\n[[package]]\nname = "PyQt6"\nversion = "6.7.0"\n',
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            blocked_names = {v["name"].lower() for v in inv["license_violations"]}
+            self.assertIn("mysqlclient", blocked_names)
+            self.assertIn("pyqt6", blocked_names)
+
+    def test_node_package_json_yarn_and_pnpm_copyleft(self) -> None:
+        # package.json deps without package-lock.json (tinymce v7+ blocked; tinymce v6 allowed)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "package.json",
+                json.dumps(
+                    {
+                        "name": "web-app",
+                        "version": "1.0.0",
+                        "license": "MIT",
+                        "dependencies": {"tinymce": "^7.1.0", "lodash": "^4.17.21"},
+                    }
+                ),
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("tinymce", {v["name"] for v in inv["license_violations"]})
+
+        # tinymce v6 pinned is MIT -> not flagged as known copyleft
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "package.json",
+                json.dumps(
+                    {
+                        "name": "web-app-v6",
+                        "version": "1.0.0",
+                        "license": "MIT",
+                        "dependencies": {"tinymce": "^6.8.3"},
+                    }
+                ),
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        # yarn.lock copyleft detection
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "yarn.lock",
+                '# yarn lockfile v1\n\n"@ckeditor/ckeditor5-core@^41.0.0":\n  version "41.3.1"\n',
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("@ckeditor/ckeditor5-core", {v["name"] for v in inv["license_violations"]})
+
+        # pnpm-lock.yaml copyleft detection
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\npackages:\n  ckeditor5@42.0.0(react@18.2.0):\n    resolution: {integrity: sha512-abc}\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("ckeditor5", {v["name"] for v in inv["license_violations"]})
+
+    def test_nuget_csproj_and_packages_lock_copyleft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "App.csproj",
+                '<Project Sdk="Microsoft.NET.Sdk">\n'
+                "  <ItemGroup>\n"
+                '    <PackageReference Include="iText7" Version="8.0.4" />\n'
+                '    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />\n'
+                "  </ItemGroup>\n"
+                "</Project>\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("nuget", inv["summary"]["ecosystems"])
+            self.assertIn("itext7", {v["name"].lower() for v in inv["license_violations"]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "packages.lock.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "dependencies": {
+                            "net8.0": {
+                                "MySql.Data": {"type": "Direct", "resolved": "8.4.0"},
+                            }
+                        },
+                    }
+                ),
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("mysql.data", {v["name"].lower() for v in inv["license_violations"]})
+
+    def test_swiftpm_package_resolved_and_package_swift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "Package.resolved",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "pins": [
+                            {
+                                "identity": "mupdf",
+                                "kind": "remoteSourceControl",
+                                "location": "https://github.com/example/mupdf.git",
+                                "state": {"version": "1.24.0"},
+                            },
+                            {
+                                "identity": "swift-nio",
+                                "kind": "remoteSourceControl",
+                                "location": "https://github.com/apple/swift-nio.git",
+                                "state": {"version": "2.65.0"},
+                            },
+                        ],
+                    }
+                ),
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertIn("swiftpm", inv["summary"]["ecosystems"])
+            self.assertIn("mupdf", {v["name"].lower() for v in inv["license_violations"]})
+
+    def test_go_known_copyleft_without_minio_go_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "go.mod",
+                "module example.com/svc\n\ngo 1.22\n\nrequire (\n\tgithub.com/minio/minio v0.0.0-20240101\n)\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+
+        # github.com/minio/minio-go/v7 is Apache-2.0 and must NOT match github.com/minio/minio
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "go.mod",
+                "module example.com/svc\n\ngo 1.22\n\nrequire (\n\tgithub.com/minio/minio-go/v7 v7.0.70\n)\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_lowercase_spdx_or_and_negation_guarded_license(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "package-lock.json",
+                json.dumps(
+                    {
+                        "name": "dual-lower",
+                        "lockfileVersion": 3,
+                        "packages": {
+                            "": {"name": "dual-lower", "version": "1.0.0", "license": "MIT"},
+                            "node_modules/dual-pkg": {"version": "1.0.0", "license": "MIT or GPL-3.0-only"},
+                        },
+                    }
+                ),
+            )
+            _write_text(
+                root / "LICENSE",
+                "MIT License\n\n"
+                "Permission is hereby granted, free of charge, to any person obtaining a copy of this software.\n"
+                "Compliance note: this repository contains zero GNU General Public License code and is not under the GPL.\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--strict-unknown", "--json-stdout"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertEqual(inv["status"], "PASS")
+            lic_comp = next(c for c in inv["components"] if c["name"] == "LICENSE")
+            self.assertEqual(lic_comp["spdx"], "MIT")
+            self.assertEqual(lic_comp["category"], "permissive")
+            dual_comp = next(c for c in inv["components"] if c["name"] == "dual-pkg")
+            self.assertEqual(dual_comp["category"], "permissive")
+
+        # Lowercase AND with GPL must still be blocked
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "package-lock.json",
+                json.dumps(
+                    {
+                        "name": "bad-and",
+                        "lockfileVersion": 3,
+                        "packages": {
+                            "": {"name": "bad-and", "version": "1.0.0", "license": "MIT"},
+                            "node_modules/conj-pkg": {"version": "1.0.0", "license": "mit and gpl-2.0-only"},
+                        },
+                    }
+                ),
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1)
+
+    def test_third_party_copying_detected_and_tests_cn_phone_suppressed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(
+                root / "third_party/legacy_lib/COPYING",
+                "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n",
+            )
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertGreaterEqual(inv["summary"]["blocked_license_count"], 1)
+            self.assertTrue(any("third_party/legacy_lib/COPYING" in v["source_file"] for v in inv["license_violations"]))
+
+        # 11-digit number inside tests/ should be suppressed (not fail), while src/ still fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample_num = "139" + "87654321"
+            _write_text(root / "tests/test_billing.py", f"def test_id():\n    order_id = {sample_num}\n    assert order_id > 0\n")
+            proc = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            inv = json.loads(proc.stdout)
+            self.assertEqual(inv["summary"]["secret_pii_finding_count"], 0)
+            self.assertEqual(inv["summary"]["suppressed_synthetic_pii_count"], 1)
+
+            # oc_sk_ and adopt_url MUST still fail even inside tests/
+            oc_tok = "oc_sk_" + "TestSecretToken123456"
+            adopt_u = "https://clawhunt.store/" + "adopt/secret_tok_abc123"
+            _write_text(root / "tests/test_leak.py", f"TOK = '{oc_tok}'\nURL = '{adopt_u}'\n")
+            proc2 = run_cli(CHECK_LICENSES, [str(root), "--json-stdout"])
+            self.assertEqual(proc2.returncode, 1, msg=proc2.stdout + proc2.stderr)
+            inv2 = json.loads(proc2.stdout)
+            rules = {f["rule"] for f in inv2["secret_pii_findings"]}
+            self.assertIn("oc_sk_token", rules)
+            self.assertIn("clawhunt_adopt_url", rules)
+
+    def test_sha256_manifest_excludes_polyglot_build_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(root / "src/main.rs", "fn main() {}\n")
+            for ignored in (
+                "target/debug/app",
+                "dist/bundle.js",
+                "build/output.o",
+                ".build/arm64/app",
+                "bin/Debug/app.dll",
+                "obj/Debug/app.csproj.nuget.dgspec.json",
+                ".pytest_cache/v/cache/nodeids",
+            ):
+                _write_text(root / ignored, "artifact\n")
+            gen = run_cli(SHA256_MANIFEST, ["generate", str(root)])
+            self.assertEqual(gen.returncode, 0, msg=gen.stdout + gen.stderr)
+            manifest = (root / "audit/SHA256SUMS").read_text(encoding="utf-8")
+            self.assertIn("src/main.rs", manifest)
+            for prefix in ("target/", "dist/", "build/", ".build/", "bin/", "obj/", ".pytest_cache/"):
+                self.assertNotIn(prefix, manifest)
+
+    def test_delivery_gates_comment_wiring_and_token_dedup_fixes(self) -> None:
+        sys.path.insert(0, str(KIT_DIR))
+        import delivery_gates as dg
+        from collections import Counter
+
+        # 1. CODE_EXTS includes .razor, .cshtml, .html, .css
+        for ext in (".razor", ".cshtml", ".html", ".css"):
+            self.assertIn(ext, dg.CODE_EXTS)
+
+        # 2. _count_logical_lines preserves # and * lines in C/Rust/Swift while stripping # in Python
+        c_code = "#include <stdio.h>\n#define LIMIT 10\n/* block\n * doc\n */\nint f(int *p) {\n*p = LIMIT;\n// comment\nreturn *p;\n}\n"
+        c_sloc = dg._count_logical_lines(c_code, Counter(), 8, ext=".c")
+        self.assertEqual(c_sloc, 5)  # #include, #define, int f..., *p = LIMIT;, return *p;
+        rs_code = "#[derive(Debug)]\n#[test]\nfn check(v: &mut i32) {\n*v += 1;\n// ignored\n}\n"
+        rs_sloc = dg._count_logical_lines(rs_code, Counter(), 8, ext=".rs")
+        self.assertEqual(rs_sloc, 4)  # #[derive], #[test], fn check, *v += 1;
+        py_code = "# python comment\nx = 1\n\"\"\"doc\nline\n\"\"\"\ny = x + 2\n"
+        py_sloc = dg._count_logical_lines(py_code, Counter(), 8, ext=".py")
+        self.assertEqual(py_sloc, 2)
+
+        # 3. COMPONENT_WIRING_PATTERNS rejects bare 9000 / bare s3, accepts real minio/s3://
+        self.assertIsNone(dg.COMPONENT_WIRING_PATTERNS["minio"].search("limit = 9000\ns3 = 'stage3'\n"))
+        self.assertIsNotNone(dg.COMPONENT_WIRING_PATTERNS["minio"].search("endpoint = 's3://bucket/key'\n"))
+        self.assertIsNone(dg.COMPONENT_WIRING_PATTERNS["clickhouse"].search("timeout_ms = 9000\n"))
+
+        # 4. verify_real_trial_trajectory avoids double counting top-level summary + per-turn tokens
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trial_json = {
+                "model": "claude-sonnet-4-5",
+                "total_input_tokens": 4000,
+                "total_output_tokens": 800,
+                "duration_ms": 4000,
+                "turns": [
+                    {"turn": 1, "input_tokens": 1000, "output_tokens": 200, "wait_ms": 1000, "timestamp": "2026-12-30T01:00:00Z"},
+                    {"turn": 2, "input_tokens": 1000, "output_tokens": 200, "wait_ms": 1000, "timestamp": "2026-12-30T01:02:13Z"},
+                    {"turn": 3, "input_tokens": 1000, "output_tokens": 200, "wait_ms": 1000, "timestamp": "2026-12-30T01:05:41Z"},
+                    {"turn": 4, "input_tokens": 1000, "output_tokens": 200, "wait_ms": 1000, "timestamp": "2026-12-30T01:09:18Z"},
+                ],
+            }
+            _write_text(root / "audit/model_trial_log.json", json.dumps(trial_json, indent=2))
+            _write_text(
+                root / "audit/model_trial_report.md",
+                "# Trial Report\nModel: claude-sonnet-4-5 ran 4 turns against the real isolated stack.\n" + ("details " * 45),
+            )
+            errs, info = dg.verify_real_trial_trajectory(root, "B5")
+            self.assertEqual(errs, [], msg=str(errs))
+            self.assertEqual(info["trial_input_tokens"], 4000)
+            self.assertEqual(info["trial_output_tokens"], 800)
+            self.assertEqual(info["trial_duration_ms"], 4000.0)
+
+    def test_run_audit_sh_enforces_weak_copyleft_and_real_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(root / "requirements.txt", "paramiko==3.4.0\n")
+            _write_text(root / "src/app.py", "def ok():\n    return True\n")
+            proc = run_cli(RUN_AUDIT_SH, [str(root)])
+            self.assertNotEqual(proc.returncode, 0, msg="run_audit.sh must pass --fail-on-weak-copyleft")
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     runner = unittest.TextTestRunner(verbosity=2)

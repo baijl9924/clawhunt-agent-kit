@@ -28,9 +28,9 @@ CLI_FILES = [
 
 
 def sync_one(agent: dict) -> dict:
-    slug = agent["slug"]
-    aid = agent["accountId"]
-    ws_slug = common.WORKSPACES_DIR / slug
+    slug = str(agent.get("slug") or agent.get("accountId") or "")
+    aid = str(agent.get("accountId") or slug)
+    ws_dir = common.resolve_agent_workspace(agent)
     wt.wake(aid, wait_ms=12000)
     uploaded = []
     errors = []
@@ -46,7 +46,7 @@ def sync_one(agent: dict) -> dict:
             errors.append(f"scripts/{fn}: {r.get('error')}")
 
     for sfn in ("clawhunt.json", "github_pat.json"):
-        sp = ws_slug / ".secrets" / sfn
+        sp = ws_dir / ".secrets" / sfn
         if sp.is_file():
             r = wt.fs_write_bytes(aid, f".secrets/{sfn}", sp.read_bytes(), overwrite=True, create_parent=True, timeout=30)
             if r.get("ok"):

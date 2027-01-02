@@ -17,11 +17,16 @@ SCOPE_CAPS = {
 }
 SECRET_RES = [
     re.compile(r"\bcph_[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\boc_sk_[A-Za-z0-9_\-]{12,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
-    re.compile(r"\bsk-(?:live|proj)_[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"-----BEGIN (?:OPENSSH|RSA|EC|PRIVATE) KEY-----"),
-    re.compile(r"https?://clawhunt\.store/[^\s\"']*adopt[^\s\"']*", re.I),
+    re.compile(r"\bsk-(?:proj|ant|live)-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bsk_live_[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+    re.compile(r"-----BEGIN (?:(?:OPENSSH|RSA|EC|DSA|ENCRYPTED)\s+)?PRIVATE KEY-----|-----BEGIN (?:OPENSSH|RSA|EC|DSA|ENCRYPTED|PRIVATE) KEY-----"),
+    re.compile(r"\bBearer\s+(?!(?:your[_-]|example|placeholder|dummy|fake[_-]|sample|changeme|redacted|<|\{|\$))[A-Za-z0-9._~+/=-]{20,}\b"),
+    re.compile(r"(?:https?://)?clawhunt\.store/[^\s\"']*adopt[^\s\"']*", re.I),
 ]
 
 

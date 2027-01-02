@@ -20,7 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -m -s /bin/bash agent
+ARG AGENT_UID=1000
+ARG AGENT_GID=1000
+RUN groupadd -g "${AGENT_GID}" -o agent \
+    && useradd -m -u "${AGENT_UID}" -g "${AGENT_GID}" -o -s /bin/bash agent \
+    && mkdir -p /workspace \
+    && chown "${AGENT_UID}:${AGENT_GID}" /workspace
 
 COPY agent-cli/ /opt/clawhunt/agent-cli/
 COPY harbor_kit/ /opt/clawhunt/harbor_kit/
@@ -28,5 +33,7 @@ RUN chmod +x /opt/clawhunt/agent-cli/*.py /opt/clawhunt/harbor_kit/*.py /opt/cla
 
 USER agent
 WORKDIR /workspace
+ENV HOME="/workspace"
+ENV XDG_CONFIG_HOME="/workspace/.config"
 ENV PATH="/opt/clawhunt/agent-cli:/opt/clawhunt/harbor_kit:${PATH}"
 CMD ["bash"]

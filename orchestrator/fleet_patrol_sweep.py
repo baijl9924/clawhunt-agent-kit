@@ -245,8 +245,11 @@ def main():
                 live_ports[aid] = port_num
 
     def _run(a):
-        slug = a["slug"]
-        ws_dir = common.WORKSPACES_DIR / slug
+        slug = str(a.get("slug") or a.get("accountId") or "")
+        try:
+            ws_dir = common.resolve_agent_workspace(a)
+        except ValueError as e:
+            return {"slug": slug, "name": a.get("name"), "has_github_pat": False, "ok": False, "error": f"invalid_workspace: {e}"}
         creds = ws_dir / ".secrets" / "clawhunt.json"
         has_pat = (ws_dir / ".secrets" / "github_pat.json").is_file()
         if not creds.is_file():

@@ -146,7 +146,7 @@ def main():
 
     pl = sub.add_parser("list", help="List active tasks in Shared-Hub")
     pl.add_argument("--state", choices=["claimed", "in_review", "approved", "ci_failed"], default="")
-    pl.add_argument("--group", choices=["all", "code", "video", "fleet"], default="")
+    pl.add_argument("--group", choices=["all", "code", "video", "media", "fleet"], default="")
 
     ph = sub.add_parser("heartbeat")
     ph.add_argument("agent")
@@ -172,7 +172,7 @@ def main():
         print(json.dumps(r, ensure_ascii=False, indent=2))
         sys.exit(0 if code == 200 else 1)
 
-    cpath = pathlib.Path(args.cursor_file)
+    cpath = common.resolve_project_path(args.cursor_file)
     while True:
         ok = watch_once(cursor_path=cpath, include_clawhunt=args.include_clawhunt)
         if not args.follow:

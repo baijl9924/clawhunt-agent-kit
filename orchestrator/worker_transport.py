@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -210,30 +211,30 @@ def send_msg(obj):
     s.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
 def read_frame():
-    while True:
-        while len(state["rest"]) < 2:
+    def _recv_at_least(min_len):
+        while len(state["rest"]) < min_len:
             chunk = s.recv(65536)
             if not chunk:
                 raise EOFError("CDP socket closed")
             state["rest"] += chunk
+
+    while True:
+        _recv_at_least(2)
         r = state["rest"]
         op = r[0] & 0x0F
         ln = r[1] & 0x7F
         idx = 2
         if ln == 126:
-            while len(state["rest"]) < 4:
-                state["rest"] += s.recv(65536)
+            _recv_at_least(4)
             r = state["rest"]
             ln = struct.unpack("!H", r[2:4])[0]
             idx = 4
         elif ln == 127:
-            while len(state["rest"]) < 10:
-                state["rest"] += s.recv(65536)
+            _recv_at_least(10)
             r = state["rest"]
             ln = struct.unpack("!Q", r[2:10])[0]
             idx = 10
-        while len(state["rest"]) < idx + ln:
-            state["rest"] += s.recv(65536)
+        _recv_at_least(idx + ln)
         r = state["rest"]
         data = r[idx : idx + ln]
         state["rest"] = r[idx + ln :]
@@ -329,11 +330,62 @@ def _find_fleet_agent(target: str) -> dict | None:
     return None
 
 
+_HOOK_ENV_ALLOWLIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "CLAWHUNT_BASE_URL",
+    "CLAWHUNT_REQUIRE_JUDGE_APPROVAL",
+)
+
+_HOOK_ENV_SCRUB_KEYS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SHARED_TOKEN",
+    "HUB_TOKEN",
+    "WORKER_API_TOKEN",
+    "BOTARK_MUSE_API_TOKEN",
+    "BOTARK_VNC_PASSWORD",
+    "GATEWAY_PASSWORD",
+    "CLAWHUNT_API_KEY",
+)
+
+
 def _resolve_local_agent(target: str) -> dict:
-    found = _find_fleet_agent(target)
+    raw = common._validate_workspace_name(target, "target")
+    found = _find_fleet_agent(raw)
     if found:
+        if found.get("slug"):
+            common._validate_workspace_name(str(found["slug"]), "slug")
+        if found.get("accountId"):
+            common._validate_workspace_name(str(found["accountId"]), "accountId")
         return found
-    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", (target or "").strip())
+    safe = re.sub(r"[^a-zA-Z0-9._-]", "_", raw)
+    safe = common._validate_workspace_name(safe, "target")
     return {
         "accountId": safe,
         "slug": safe,
@@ -374,33 +426,96 @@ def _resolve_target_for_backend(
 
 def _agent_workspace(target: str) -> tuple[str, pathlib.Path]:
     agent = _resolve_local_agent(target)
-    slug = str(agent.get("slug") or "").strip()
-    aid = str(agent.get("accountId") or slug or target).strip()
-    if slug and (common.WORKSPACES_DIR / slug).exists() and not (common.WORKSPACES_DIR / aid).exists():
-        ws = (common.WORKSPACES_DIR / slug).resolve()
-    else:
-        ws = (common.WORKSPACES_DIR / aid).resolve()
-    ws.mkdir(parents=True, exist_ok=True)
+    ws = common.resolve_agent_workspace(agent, create=True)
+    ws_root = common.WORKSPACES_DIR.resolve()
+    if ws_root not in ws.parents:
+        raise ValueError(f"Workspace path escapes WORKSPACES_DIR: {ws}")
+    aid = str(agent.get("accountId") or agent.get("slug") or target).strip()
     return aid, ws
 
 
-def _local_hook_env(agent: dict, ws: pathlib.Path) -> dict:
-    """Build isolated per-agent env so local multi-agent runs do not share global gh/git config."""
-    env = os.environ.copy()
+def _local_hook_env(agent: dict, ws: pathlib.Path, prompt_path: pathlib.Path | None = None) -> dict:
+    """Build hardened minimal allowlist per-agent env so local multi-agent runs cannot leak host creds."""
+    env = {}
+    for k in _HOOK_ENV_ALLOWLIST:
+        val = os.environ.get(k)
+        if val is not None:
+            env[k] = val
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    for k in _HOOK_ENV_SCRUB_KEYS:
+        env.pop(k, None)
+
     secrets_dir = ws / ".secrets"
     gh_dir = secrets_dir / "gh"
-    gh_dir.mkdir(parents=True, exist_ok=True)
-    for d in (secrets_dir, gh_dir):
+    xdg_cfg = ws / ".config"
+    xdg_cache = ws / ".cache"
+    for d in (secrets_dir, gh_dir, xdg_cfg, xdg_cache):
+        d.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(d, 0o700)
         except OSError:
             pass
+
+    aid = str(agent.get("accountId") or agent.get("slug") or ws.name).strip()
+    env["HOME"] = str(ws)
+    env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
     env["GH_CONFIG_DIR"] = str(gh_dir)
     env["GIT_CONFIG_GLOBAL"] = str(secrets_dir / "gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["CLAWHUNT_AGENT_ID"] = aid
+    env["CLAWHUNT_WORKSPACE"] = str(ws)
+    if prompt_path is not None:
+        env["CLAWHUNT_PROMPT_FILE"] = str(prompt_path)
     gh_user = str(agent.get("github_user") or "").strip()
     if gh_user:
         env["CLAWHUNT_EXPECTED_GH_USER"] = gh_user
     return env
+
+
+def _build_hook_command(hook_tpl: str, aid: str, ws: pathlib.Path, prompt_path: pathlib.Path) -> tuple[list[str], pathlib.Path | None]:
+    """Parse WORKER_DISPATCH_CMD via shlex without shell=True, substituting placeholders and `< stdin`."""
+    raw_tokens = shlex.split(hook_tpl)
+    repls = {
+        "{agent_id}": aid,
+        "{workspace}": str(ws),
+        "{prompt_file}": str(prompt_path),
+    }
+
+    def _subst(tok: str) -> str:
+        out = tok
+        for k, v in repls.items():
+            if k in out:
+                out = out.replace(k, v)
+        return out
+
+    argv: list[str] = []
+    stdin_path: pathlib.Path | None = None
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok == "<":
+            if i + 1 >= len(raw_tokens):
+                raise ValueError("Missing filename after '<' stdin redirection in WORKER_DISPATCH_CMD")
+            stdin_path = pathlib.Path(_subst(raw_tokens[i + 1]))
+            i += 2
+            continue
+        if tok.startswith("<") and len(tok) > 1:
+            stdin_path = pathlib.Path(_subst(tok[1:]))
+            i += 1
+            continue
+        argv.append(_subst(tok))
+        i += 1
+    if not argv:
+        raise ValueError("WORKER_DISPATCH_CMD produced an empty command")
+    return argv, stdin_path
+
+
+def _reap_background_proc(proc: subprocess.Popen):
+    try:
+        proc.wait()
+    except Exception:
+        pass
 
 
 def _safe_rel_path(workspace: pathlib.Path, rel: str) -> pathlib.Path:
@@ -660,11 +775,11 @@ def fs_list(target: str, path: str = ".", timeout: int = 30, env_file: str | Non
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
 
-    aid, ws = _agent_workspace(target)
     try:
+        aid, ws = _agent_workspace(target)
         p = _safe_rel_path(ws, rel)
     except ValueError as e:
-        return {"ok": False, "accountId": aid, "error": str(e)}
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     if not p.exists():
         return {"ok": False, "accountId": aid, "error": f"not_found: {rel}"}
     if not p.is_dir():
@@ -754,11 +869,11 @@ def fs_read_bytes(target: str, path: str, offset: int = 0, max_bytes: int = 5242
         res["bytes"] = len(raw)
         return res
 
-    aid, ws = _agent_workspace(target)
     try:
+        aid, ws = _agent_workspace(target)
         p = _safe_rel_path(ws, path)
     except ValueError as e:
-        return {"ok": False, "accountId": aid, "path": path, "error": str(e)}
+        return {"ok": False, "transport": "local", "accountId": target, "path": path, "error": str(e)}
     if not p.is_file():
         return {"ok": False, "accountId": aid, "path": path, "error": f"not_found: {path}"}
     raw_all = p.read_bytes()
@@ -806,25 +921,39 @@ def fs_write_bytes(target: str, path: str, data: bytes, overwrite: bool = True, 
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
 
-    aid, ws = _agent_workspace(target)
     try:
+        aid, ws = _agent_workspace(target)
         p = _safe_rel_path(ws, path)
     except ValueError as e:
-        return {"ok": False, "accountId": aid, "path": path, "error": str(e)}
+        return {"ok": False, "transport": "local", "accountId": target, "path": path, "error": str(e)}
     if p.exists() and not overwrite and not append:
         return {"ok": False, "accountId": aid, "path": path, "error": "file_exists"}
+    is_secret = ".secrets" in p.parts
     if create_parent:
         p.parent.mkdir(parents=True, exist_ok=True)
-    if append:
-        with open(p, "ab") as f:
+        if is_secret:
+            for anc in (p.parent, *p.parent.parents):
+                if anc == ws or ws not in anc.parents:
+                    break
+                if ".secrets" in anc.parts or anc.name == ".secrets":
+                    try:
+                        os.chmod(anc, 0o700)
+                    except OSError:
+                        pass
+    if is_secret:
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+        fd = os.open(str(p), flags, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(data)
-    else:
-        p.write_bytes(data)
-    if ".secrets" in p.parts:
         try:
             os.chmod(p, 0o600)
         except OSError:
             pass
+    elif append:
+        with open(p, "ab") as f:
+            f.write(data)
+    else:
+        p.write_bytes(data)
     return {"ok": True, "transport": "local", "accountId": aid, "path": path, "bytes": len(data)}
 
 
@@ -856,8 +985,11 @@ def send_message(
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
 
-    agent = _resolve_local_agent(target)
-    aid, ws = _agent_workspace(target)
+    try:
+        agent = _resolve_local_agent(target)
+        aid, ws = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     inbox = ws / "inbox"
     inbox.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc)
@@ -874,38 +1006,97 @@ def send_message(
 
     hook_tpl = common.get_setting("WORKER_DISPATCH_CMD", "", env_file=env_file).strip()
     hook_result = None
+    hook_ok = True
+    hook_error = None
     if hook_tpl:
-        hook_env = _local_hook_env(agent, ws)
-        cmd_str = (
-            hook_tpl
-            .replace("{agent_id}", shlex.quote(aid))
-            .replace("{workspace}", shlex.quote(str(ws)))
-            .replace("{prompt_file}", shlex.quote(str(prompt_path)))
-        )
+        hook_env = _local_hook_env(agent, ws, prompt_path=prompt_path)
+        try:
+            argv, stdin_path = _build_hook_command(hook_tpl, aid, ws, prompt_path)
+        except ValueError as e:
+            return {
+                "ok": False,
+                "transport": "local",
+                "accountId": aid,
+                "error": f"invalid_dispatch_cmd: {e}",
+                "replyStatus": "error",
+                "promptFile": str(prompt_path),
+            }
         if wait:
+            stdin_fh = None
             try:
-                proc = subprocess.run(cmd_str, shell=True, cwd=str(ws), env=hook_env, capture_output=True, text=True, timeout=max(10, timeout_ms // 1000))
+                if stdin_path is not None:
+                    stdin_fh = open(stdin_path, "rb")
+                proc = subprocess.run(
+                    argv,
+                    shell=False,
+                    cwd=str(ws),
+                    env=hook_env,
+                    stdin=stdin_fh,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(10, timeout_ms // 1000),
+                )
                 reply_txt = (proc.stdout or proc.stderr or "").strip()
                 with open(msg_log, "a", encoding="utf-8") as f:
                     f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "role": "bot", "rc": proc.returncode, "text": reply_txt}, ensure_ascii=False) + "\n")
+                hook_ok = (proc.returncode == 0)
+                if not hook_ok:
+                    hook_error = f"hook_exit_{proc.returncode}"
                 hook_result = {"executed": True, "rc": proc.returncode, "reply": reply_txt[:2000]}
             except subprocess.TimeoutExpired:
                 return {"ok": False, "transport": "local", "accountId": aid, "timedOut": True, "replyStatus": "timed_out", "promptFile": str(prompt_path)}
+            except OSError as e:
+                return {"ok": False, "transport": "local", "accountId": aid, "error": f"hook_exec_failed: {e}", "replyStatus": "error", "promptFile": str(prompt_path)}
+            finally:
+                if stdin_fh is not None:
+                    try:
+                        stdin_fh.close()
+                    except OSError:
+                        pass
         else:
-            subprocess.Popen(cmd_str, shell=True, cwd=str(ws), env=hook_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            hook_result = {"executed": True, "background": True}
+            stdin_fh = None
+            try:
+                if stdin_path is not None:
+                    stdin_fh = open(stdin_path, "rb")
+                proc = subprocess.Popen(
+                    argv,
+                    shell=False,
+                    cwd=str(ws),
+                    env=hook_env,
+                    stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                threading.Thread(target=_reap_background_proc, args=(proc,), daemon=True).start()
+                hook_result = {"executed": True, "background": True, "pid": proc.pid}
+            except OSError as e:
+                return {"ok": False, "transport": "local", "accountId": aid, "error": f"hook_exec_failed: {e}", "replyStatus": "error", "promptFile": str(prompt_path)}
+            finally:
+                if stdin_fh is not None:
+                    try:
+                        stdin_fh.close()
+                    except OSError:
+                        pass
 
-    return {
-        "ok": True,
+    reply_status = "queued"
+    if wait and hook_tpl and hook_result is not None:
+        reply_status = "completed" if hook_ok else "error"
+
+    out = {
+        "ok": hook_ok,
         "transport": "local",
         "accountId": aid,
         "accepted": True,
         "delivery": "local_hook" if hook_tpl else "local_inbox",
-        "replyStatus": "completed" if (wait and hook_result and hook_result.get("rc") == 0) else "queued",
+        "replyStatus": reply_status,
         "promptFile": str(prompt_path),
         "sharedHubMailed": hub_mailed,
         "hook": hook_result,
     }
+    if hook_error:
+        out["error"] = hook_error
+    return out
 
 
 def get_messages(target: str, limit: int = 20, env_file: str | None = None, base_url: str | None = None, token: str | None = None) -> dict:
@@ -918,7 +1109,10 @@ def get_messages(target: str, limit: int = 20, env_file: str | None = None, base
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
 
-    aid, ws = _agent_workspace(target)
+    try:
+        aid, ws = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     msg_log = ws / "inbox" / "messages.jsonl"
     msgs = []
     if msg_log.is_file():
@@ -972,7 +1166,10 @@ def wake(target: str, wait_ms: int = 12000, env_file: str | None = None, base_ur
             res.setdefault("ok", 200 <= code < 300)
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
-    aid, _ = _agent_workspace(target)
+    try:
+        aid, _ = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     return {"ok": True, "transport": "local", "accountId": aid, "status": "online"}
 
 
@@ -985,7 +1182,10 @@ def sleep(target: str, env_file: str | None = None, base_url: str | None = None,
             res.setdefault("ok", 200 <= code < 300)
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
-    aid, _ = _agent_workspace(target)
+    try:
+        aid, _ = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     return {"ok": True, "transport": "local", "accountId": aid, "status": "idle"}
 
 
@@ -998,7 +1198,10 @@ def cancel(target: str, env_file: str | None = None, base_url: str | None = None
             res.setdefault("ok", 200 <= code < 300)
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
-    aid, _ = _agent_workspace(target)
+    try:
+        aid, _ = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     return {"ok": True, "transport": "local", "accountId": aid, "cancelled": True}
 
 
@@ -1027,7 +1230,10 @@ def refresh_quota(target: str, timeout: int = 30, env_file: str | None = None, b
             res.setdefault("ok", 200 <= code < 300)
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
-    aid, _ = _agent_workspace(target)
+    try:
+        aid, _ = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     return {"ok": True, "transport": "local", "accountId": aid, "quota": {"mode": "local"}}
 
 
@@ -1056,7 +1262,10 @@ def get_proxy(target: str, timeout: int = 20, env_file: str | None = None, base_
             res.setdefault("ok", 200 <= code < 300)
             return res
         return {"ok": False, "transport": "http", "error": f"http_{code}"}
-    aid, _ = _agent_workspace(target)
+    try:
+        aid, _ = _agent_workspace(target)
+    except ValueError as e:
+        return {"ok": False, "transport": "local", "accountId": target, "error": str(e)}
     return {"ok": True, "transport": "local", "accountId": aid, "proxy": {"mode": "direct"}}
 
 

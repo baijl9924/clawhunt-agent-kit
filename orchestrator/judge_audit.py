@@ -23,10 +23,12 @@ import os
 import pathlib
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -36,10 +38,14 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(HARBOR_KIT))
 sys.path.insert(0, str(AGENT_CLI))
 import common  # noqa: E402
+import delivery_gates  # noqa: E402
 import hub_tasks  # noqa: E402
 import rubric_engine as harbor_rubric  # noqa: E402
 import substance_gate as sg  # noqa: E402
 import worker_transport as wt  # noqa: E402
+
+GITHUB_REPO_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 KNOWN_COPYLEFT_PYPI = {
     "psycopg2": "LGPL-3.0",
@@ -47,12 +53,23 @@ KNOWN_COPYLEFT_PYPI = {
     "certifi": "MPL-2.0",
     "chardet": "LGPL-2.1",
     "mysqlclient": "GPL-2.0",
+    "mysql-connector-python": "GPL-2.0",
     "pymupdf": "AGPL-3.0",
     "fitz": "AGPL-3.0",
+    "ultralytics": "AGPL-3.0",
+    "scapy": "GPL-2.0",
+    "fuzzywuzzy": "GPL-2.0",
     "python-levenshtein": "GPL-2.0",
     "unidecode": "GPL-2.0",
     "pylint": "GPL-2.0",
     "pygobject": "LGPL-2.1",
+    "pycairo": "LGPL-2.1",
+    "paramiko": "LGPL-2.1",
+    "pyside6": "LGPL-3.0",
+    "pyside2": "LGPL-3.0",
+    "fpdf2": "LGPL-3.0",
+    "hypothesis": "MPL-2.0",
+    "pathspec": "MPL-2.0",
     "pyqt5": "GPL-3.0",
     "pyqt6": "GPL-3.0",
     "reportlab-gpl": "GPL-3.0",
@@ -104,8 +121,300 @@ def detect_manifest(repo_dir: pathlib.Path, preferred: str = "") -> str | None:
     return None
 
 
+def _parse_compose_yaml_full(compose_text: str) -> dict:
+    """Stdlib YAML parser extracting services (build/image/network_mode/networks) and top-level networks."""
+    services: dict[str, dict] = {}
+    networks: dict[str, dict] = {}
+    section: str | None = None
+    section_indent = -1
+    cur_item: str | None = None
+    item_indent = -1
+    sub_block: str | None = None
+    sub_indent = -1
+
+    for raw_ln in compose_text.splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith("#"):
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        stripped = raw_ln.strip()
+
+        if section is None or indent <= section_indent:
+            sub_block = None
+            cur_item = None
+            if stripped == "services:" or stripped.startswith("services: "):
+                section = "services"
+                section_indent = indent
+            elif stripped == "networks:" or stripped.startswith("networks: "):
+                section = "networks"
+                section_indent = indent
+            else:
+                section = None
+                section_indent = indent
+            continue
+
+        if section == "services":
+            if cur_item is None or indent <= item_indent:
+                sub_block = None
+                m = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$", stripped)
+                if m:
+                    cur_item = m.group(1)
+                    item_indent = indent
+                    services[cur_item] = {
+                        "image": "",
+                        "has_build": False,
+                        "network_mode": "",
+                        "networks": [],
+                        "command": "",
+                    }
+                continue
+
+            if sub_block == "networks":
+                if indent <= sub_indent:
+                    sub_block = None
+                else:
+                    if stripped.startswith("- "):
+                        net_name = stripped[2:].split("#", 1)[0].strip().strip("\"'")
+                        if net_name and net_name not in services[cur_item]["networks"]:
+                            services[cur_item]["networks"].append(net_name)
+                    else:
+                        nm = re.match(r"^([A-Za-z0-9_.-]+)\s*:", stripped)
+                        if nm and nm.group(1) not in services[cur_item]["networks"]:
+                            services[cur_item]["networks"].append(nm.group(1))
+                    continue
+
+            if stripped.startswith("image:"):
+                services[cur_item]["image"] = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+            elif stripped.startswith("build:"):
+                services[cur_item]["has_build"] = True
+            elif stripped.startswith("network_mode:"):
+                services[cur_item]["network_mode"] = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+            elif stripped.startswith("command:"):
+                services[cur_item]["command"] = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("networks:"):
+                inline_val = stripped.split(":", 1)[1].split("#", 1)[0].strip()
+                if inline_val.startswith("[") and inline_val.endswith("]"):
+                    for part in inline_val[1:-1].split(","):
+                        n = part.strip().strip("\"'")
+                        if n and n not in services[cur_item]["networks"]:
+                            services[cur_item]["networks"].append(n)
+                elif not inline_val:
+                    sub_block = "networks"
+                    sub_indent = indent
+
+        elif section == "networks":
+            if cur_item is None or indent <= item_indent:
+                m = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", stripped)
+                if m:
+                    cur_item = m.group(1)
+                    item_indent = indent
+                    inline_ext = bool(re.search(r"\bexternal\s*:\s*(?:true|yes|1)\b", m.group(2), re.I))
+                    networks[cur_item] = {"external": inline_ext}
+                continue
+            if stripped.startswith("external:"):
+                val = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'").lower()
+                if val in ("true", "yes", "1", ""):
+                    networks[cur_item]["external"] = True
+
+    return {"services": services, "networks": networks}
+
+
+def _inspect_compose_config(compose_file: pathlib.Path, proj_name: str, repo_dir: pathlib.Path, env_extra: dict) -> dict:
+    """Inspect compose services and networks via `docker compose config --format json` with YAML fallback."""
+    yaml_parsed = _parse_compose_yaml_full(compose_file.read_text(encoding="utf-8", errors="ignore"))
+    rc, out, _ = run_cmd(
+        ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "config", "--format", "json"],
+        cwd=repo_dir,
+        timeout=30,
+        env=env_extra,
+        clean_env=True,
+    )
+    if rc != 0 or not out.strip():
+        return yaml_parsed
+    try:
+        cfg = json.loads(out)
+    except Exception:
+        return yaml_parsed
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("services"), dict):
+        return yaml_parsed
+
+    services: dict[str, dict] = {}
+    for sname, sobj in cfg["services"].items():
+        if not isinstance(sobj, dict):
+            continue
+        raw_nets = sobj.get("networks")
+        net_list: list[str] = []
+        if isinstance(raw_nets, dict):
+            net_list = [str(k) for k in raw_nets.keys()]
+        elif isinstance(raw_nets, list):
+            net_list = [str(x) for x in raw_nets if isinstance(x, str)]
+        services[str(sname)] = {
+            "image": str(sobj.get("image") or ""),
+            "has_build": bool(sobj.get("build")),
+            "network_mode": str(sobj.get("network_mode") or "").strip(),
+            "networks": net_list,
+            "command": str(sobj.get("command") or ""),
+        }
+
+    networks: dict[str, dict] = {}
+    raw_top_nets = cfg.get("networks")
+    if isinstance(raw_top_nets, dict):
+        for nname, nobj in raw_top_nets.items():
+            ext_flag = False
+            if isinstance(nobj, dict):
+                ext_val = nobj.get("external")
+                ext_flag = bool(ext_val) if not isinstance(ext_val, str) else ext_val.lower() not in ("false", "0", "no", "")
+            networks[str(nname)] = {"external": ext_flag}
+
+    # Merge any raw YAML external flags or network_mode entries in case compose normalized them
+    for nname, nmeta in yaml_parsed["networks"].items():
+        networks.setdefault(nname, {"external": False})
+        if nmeta.get("external"):
+            networks[nname]["external"] = True
+    for sname, smeta in yaml_parsed["services"].items():
+        if sname in services and not services[sname]["network_mode"] and smeta.get("network_mode"):
+            services[sname]["network_mode"] = smeta["network_mode"]
+
+    return {"services": services, "networks": networks}
+
+
+def _validate_compose_isolation(compose_meta: dict) -> tuple[list[str], list[str]]:
+    """Validate compose networks/network_mode against egress bypasses and return `(errors, all_network_names)`."""
+    services = compose_meta.get("services") or {}
+    networks = compose_meta.get("networks") or {}
+    errors: list[str] = []
+    all_nets: set[str] = {"default"}
+
+    for nname, nmeta in networks.items():
+        all_nets.add(nname)
+        if isinstance(nmeta, dict) and nmeta.get("external"):
+            errors.append(
+                f"compose isolation violation: network '{nname}' declares external: true (cannot enforce internal: true)"
+            )
+
+    for sname, smeta in services.items():
+        for net in smeta.get("networks") or []:
+            all_nets.add(net)
+        nmode = (smeta.get("network_mode") or "").strip()
+        if not nmode:
+            continue
+        low = nmode.lower()
+        if low == "none":
+            continue
+        if low.startswith("service:"):
+            target_svc = nmode.split(":", 1)[1].strip()
+            if target_svc in services:
+                continue
+        errors.append(
+            f"compose isolation violation: service '{sname}' sets forbidden network_mode={nmode!r}"
+        )
+
+    return errors, sorted(all_nets)
+
+
+def _write_internal_networks_override(all_nets: list[str], suffix: str) -> pathlib.Path:
+    override_file = pathlib.Path(tempfile.gettempdir()) / f"chjudge_net_{suffix}.yml"
+    lines = ["networks:"]
+    for nname in all_nets:
+        safe_net = re.sub(r"[^A-Za-z0-9_.-]", "", nname)
+        if safe_net:
+            lines.append(f"  {safe_net}:")
+            lines.append("    internal: true")
+    override_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return override_file
+
+
+def _write_verify_sec_override(app_service_name: str, suffix: str) -> pathlib.Path:
+    sec_file = pathlib.Path(tempfile.gettempdir()) / f"chjudge_sec_{suffix}.yml"
+    safe_svc = re.sub(r"[^A-Za-z0-9_.-]", "", app_service_name)
+    lines = [
+        "services:",
+        f"  {safe_svc}:",
+        "    cap_drop:",
+        "      - ALL",
+        "    security_opt:",
+        "      - no-new-privileges:true",
+    ]
+    sec_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return sec_file
+
+
+def _select_built_app_service(services: dict[str, dict]) -> tuple[str | None, list[str]]:
+    """Select the primary built application service via `build:` metadata (never backing images)."""
+    built_services = [sname for sname, meta in services.items() if meta.get("has_build")]
+    if not built_services:
+        return None, []
+    non_backing = [
+        sname for sname in built_services
+        if delivery_gates._detect_backing_kind(services[sname].get("image") or "") is None
+    ]
+    pool = non_backing or built_services
+    preferred_names = ("app", "api", "backend", "server", "web", "service", "solver", "worker", "main", "cli")
+    for pref in preferred_names:
+        for sname in pool:
+            if sname.lower() == pref or sname.lower().startswith(pref + "-") or sname.lower().startswith(pref + "_"):
+                return sname, built_services
+    return pool[0], built_services
+
+
+def _detect_auto_verify_cmd(repo_dir: pathlib.Path) -> str:
+    """Detect in-container test command across polyglot stacks; fail closed (exit 127) if runner missing."""
+    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", ".build", "bin", "obj", "dist", "build"}
+
+    def _has_glob(pattern: str) -> bool:
+        for fp in repo_dir.rglob(pattern):
+            if fp.is_file() and not any(p in skip_dirs for p in fp.relative_to(repo_dir).parts[:-1]):
+                return True
+        return False
+
+    if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or _has_glob("test_*.py") or _has_glob("*_test.py"):
+        return (
+            'if command -v pytest >/dev/null 2>&1; then pytest -q; '
+            'elif command -v python3 >/dev/null 2>&1; then python3 -m unittest discover; '
+            'else echo "missing python/pytest runner" >&2; exit 127; fi'
+        )
+    if (repo_dir / "go.mod").is_file():
+        return 'if command -v go >/dev/null 2>&1; then go test ./...; else echo "missing go runner" >&2; exit 127; fi'
+    if (repo_dir / "Cargo.toml").is_file():
+        return 'if command -v cargo >/dev/null 2>&1; then cargo test; else echo "missing cargo runner" >&2; exit 127; fi'
+    if _has_glob("*.csproj") or _has_glob("*.sln"):
+        return 'if command -v dotnet >/dev/null 2>&1; then dotnet test --nologo; else echo "missing dotnet runner" >&2; exit 127; fi'
+    if (repo_dir / "Package.swift").is_file():
+        return 'if command -v swift >/dev/null 2>&1; then swift test; else echo "missing swift runner" >&2; exit 127; fi'
+    if (repo_dir / "package.json").is_file():
+        return 'if command -v npm >/dev/null 2>&1; then npm test; else echo "missing npm runner" >&2; exit 127; fi'
+    return ""
+
+
+def _copy_local_repo_safe(src: pathlib.Path, dst: pathlib.Path) -> list[str]:
+    """Copy a local repo preserving symlinks and stripping/reporting any symlink escaping the repo root."""
+    src_resolved = src.resolve()
+    shutil.copytree(src_resolved, dst, symlinks=True)
+    dst_resolved = dst.resolve()
+    unsafe: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(dst_resolved, topdown=True, followlinks=False):
+        cur = pathlib.Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            entry = cur / name
+            if not entry.is_symlink():
+                continue
+            raw_target = os.readlink(entry)
+            resolved_target = (entry.parent / raw_target).resolve()
+            rel = entry.relative_to(dst_resolved).as_posix()
+            if os.path.isabs(raw_target) or (
+                resolved_target != dst_resolved and dst_resolved not in resolved_target.parents
+            ):
+                unsafe.append(f"unsafe symlink escaping repo root: {rel} -> {raw_target}")
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+                if name in dirnames:
+                    dirnames.remove(name)
+    return unsafe
+
+
 def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = "", timeout: int = 600) -> dict:
-    """If Dockerfile or docker-compose exists, run cold build + isolated --network=none container check."""
+    """Run cold Docker build + isolated internal-network Compose / --network=none container verification."""
     compose_file = next(
         (repo_dir / n for n in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml") if (repo_dir / n).is_file()),
         None,
@@ -119,8 +428,11 @@ def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = 
         "ok": False,
         "build_mode": None,
         "build_ok": False,
+        "compose_multi_service_up": None,
+        "compose_services_running": [],
+        "app_service": None,
         "verify_cmd": verify_cmd or None,
-        "verify_ok": None,
+        "verify_ok": False,
         "warnings": [],
         "errors": [],
     }
@@ -132,12 +444,33 @@ def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = 
     suffix = f"{pid}_{random.randint(1000, 9999)}"
     proj_name = f"chjudge_{suffix}"
     img_tag = f"chjudge-img-{suffix}:audit"
+    run_cname = f"chjudge_run_{suffix}"
     env_extra = {"COMPOSE_PROJECT_NAME": proj_name}
     target_image = None
+    override_file: pathlib.Path | None = None
+    verify_sec_override: pathlib.Path | None = None
+    app_service_name: str | None = None
+    built_image_ids: set[str] = set()
+    spawned_containers: list[str] = []
 
     try:
         if compose_file is not None:
             result["build_mode"] = f"docker_compose:{compose_file.name}"
+            compose_meta = _inspect_compose_config(compose_file, proj_name, repo_dir, env_extra)
+            compose_services = compose_meta.get("services") or {}
+            iso_errors, all_nets = _validate_compose_isolation(compose_meta)
+            if iso_errors:
+                result["errors"].extend(iso_errors)
+                return result
+
+            app_service_name, built_services = _select_built_app_service(compose_services)
+            result["app_service"] = app_service_name
+            if not app_service_name:
+                result["errors"].append(
+                    f"docker compose file {compose_file.name} defines zero buildable services (refusing to test inside base/infra image)"
+                )
+                return result
+
             rc_b, out_b, err_b = run_cmd(
                 ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "build", "--no-cache"],
                 cwd=repo_dir, timeout=timeout, env=env_extra, clean_env=True,
@@ -146,15 +479,94 @@ def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = 
             if rc_b != 0:
                 result["errors"].append(f"docker compose build --no-cache failed (rc={rc_b}): {(err_b or out_b)[-400:]}")
                 return result
-            rc_img, out_img, _ = run_cmd(
-                ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "config", "--images"],
-                cwd=repo_dir, timeout=30, env=env_extra, clean_env=True,
-            )
-            if rc_img == 0:
-                for cand_img in [ln.strip() for ln in out_img.splitlines() if ln.strip()]:
-                    if run_cmd(["docker", "image", "inspect", cand_img], timeout=15, clean_env=True)[0] == 0:
-                        target_image = cand_img
+
+            # Capture exact built image IDs for all buildable services (including explicit `image:` tags) for cleanup
+            for bsvc in built_services:
+                rc_bi, out_bi, _ = run_cmd(
+                    ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "images", "-q", bsvc],
+                    cwd=repo_dir, timeout=30, env=env_extra, clean_env=True,
+                )
+                if rc_bi == 0:
+                    for iid in [ln.strip() for ln in out_bi.splitlines() if ln.strip()]:
+                        built_image_ids.add(iid)
+                cand_names = []
+                explicit_img = (compose_services.get(bsvc) or {}).get("image") or ""
+                if explicit_img:
+                    cand_names.append(explicit_img)
+                cand_names.extend([f"{proj_name}-{bsvc}", f"{proj_name}_{bsvc}"])
+                for cname in cand_names:
+                    rc_ins, out_ins, _ = run_cmd(
+                        ["docker", "image", "inspect", "--format", "{{.Id}}", cname],
+                        timeout=15, clean_env=True,
+                    )
+                    if rc_ins == 0 and out_ins.strip():
+                        built_image_ids.add(out_ins.strip())
+                        if bsvc == app_service_name and not target_image:
+                            target_image = cname
                         break
+
+            if not target_image:
+                rc_ai, out_ai, _ = run_cmd(
+                    ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "images", "-q", app_service_name],
+                    cwd=repo_dir, timeout=30, env=env_extra, clean_env=True,
+                )
+                if rc_ai == 0:
+                    ids = [ln.strip() for ln in out_ai.splitlines() if ln.strip()]
+                    if ids:
+                        target_image = ids[0]
+                        built_image_ids.add(ids[0])
+
+            # Multi-service startup with internal: true enforced on ALL compose networks
+            if len(compose_services) >= 2:
+                override_file = _write_internal_networks_override(all_nets, suffix)
+                rc_up, out_up, err_up = run_cmd(
+                    [
+                        "docker", "compose", "-p", proj_name,
+                        "-f", str(compose_file), "-f", str(override_file),
+                        "up", "-d", "--wait", "--wait-timeout", "90",
+                    ],
+                    cwd=repo_dir, timeout=150, env=env_extra, clean_env=True,
+                )
+                if rc_up != 0 and ("unknown flag" in (err_up + out_up).lower() or "--wait" in (err_up + out_up).lower()):
+                    rc_up, out_up, err_up = run_cmd(
+                        [
+                            "docker", "compose", "-p", proj_name,
+                            "-f", str(compose_file), "-f", str(override_file),
+                            "up", "-d",
+                        ],
+                        cwd=repo_dir, timeout=120, env=env_extra, clean_env=True,
+                    )
+                    if rc_up == 0:
+                        time.sleep(6.0)
+                if rc_up != 0:
+                    result["compose_multi_service_up"] = False
+                    result["errors"].append(
+                        f"docker compose multi-service up failed (rc={rc_up}): {(err_up or out_up)[-400:]}"
+                    )
+                    return result
+
+                rc_ps, out_ps, _ = run_cmd(
+                    [
+                        "docker", "compose", "-p", proj_name,
+                        "-f", str(compose_file), "-f", str(override_file),
+                        "ps", "--services", "--status", "running",
+                    ],
+                    cwd=repo_dir, timeout=30, env=env_extra, clean_env=True,
+                )
+                running_svcs = [ln.strip() for ln in out_ps.splitlines() if ln.strip()] if rc_ps == 0 else []
+                result["compose_services_running"] = running_svcs
+                backing_svcs = [
+                    s for s, meta in compose_services.items()
+                    if not meta.get("has_build") and delivery_gates._detect_backing_kind(meta.get("image") or "") is not None
+                ]
+                dead_backing = [s for s in backing_svcs if s not in running_svcs]
+                if dead_backing:
+                    result["compose_multi_service_up"] = False
+                    result["errors"].append(
+                        f"compose backing component service(s) failed to stay running: {dead_backing} (running={running_svcs})"
+                    )
+                    return result
+                result["compose_multi_service_up"] = True
         else:
             result["build_mode"] = "dockerfile"
             rc_b, out_b, err_b = run_cmd(
@@ -166,45 +578,71 @@ def run_docker_verification(repo_dir: pathlib.Path, pid: int, verify_cmd: str = 
                 result["errors"].append(f"docker build --no-cache failed (rc={rc_b}): {(err_b or out_b)[-400:]}")
                 return result
             target_image = img_tag
+            rc_ins, out_ins, _ = run_cmd(["docker", "image", "inspect", "--format", "{{.Id}}", img_tag], timeout=15, clean_env=True)
+            if rc_ins == 0 and out_ins.strip():
+                built_image_ids.add(out_ins.strip())
 
-        if target_image:
-            auto_cmd = verify_cmd
-            if not auto_cmd:
-                if (repo_dir / "pytest.ini").is_file() or (repo_dir / "pyproject.toml").is_file() or list(repo_dir.glob("**/test_*.py")):
-                    auto_cmd = "if command -v pytest >/dev/null 2>&1; then pytest -q; elif command -v python3 >/dev/null 2>&1; then python3 -m unittest discover; fi"
-                elif (repo_dir / "package.json").is_file():
-                    auto_cmd = "if [ -f package.json ] && command -v npm >/dev/null 2>&1; then npm test --if-present; fi"
-                elif (repo_dir / "go.mod").is_file():
-                    auto_cmd = "if command -v go >/dev/null 2>&1; then go test ./...; fi"
-                elif (repo_dir / "Cargo.toml").is_file():
-                    auto_cmd = "if command -v cargo >/dev/null 2>&1; then cargo test; fi"
-            result["verify_cmd"] = auto_cmd or None
-            inner = (
-                f"rm -rf /tmp/audit_work && mkdir -p /tmp/audit_work && cp -a /audit_repo/. /tmp/audit_work/ && cd /tmp/audit_work && {auto_cmd}"
-                if auto_cmd else "true"
-            )
+        auto_cmd = verify_cmd.strip() if verify_cmd else _detect_auto_verify_cmd(repo_dir)
+        result["verify_cmd"] = auto_cmd or None
+        if not auto_cmd:
+            result["verify_ok"] = False
+            result["errors"].append("no executable test suite or --verify-cmd detected for containerized verification")
+            return result
+
+        inner = f"rm -rf /tmp/audit_work && mkdir -p /tmp/audit_work && cp -a /audit_repo/. /tmp/audit_work/ && cd /tmp/audit_work && {auto_cmd}"
+        spawned_containers.append(run_cname)
+
+        if compose_file is not None and override_file is not None and app_service_name and result.get("compose_multi_service_up"):
+            verify_sec_override = _write_verify_sec_override(app_service_name, suffix)
             cmd = [
-                "docker", "run", "--rm", "--network=none", "--cap-drop=ALL",
+                "docker", "compose", "-p", proj_name,
+                "-f", str(compose_file), "-f", str(override_file), "-f", str(verify_sec_override),
+                "run", "-T", "--rm", "--no-deps", "--name", run_cname,
+                "--cap-drop=ALL",
+                "-v", f"{repo_dir}:/audit_repo:ro",
+                "--entrypoint", "sh", app_service_name, "-lc", inner,
+            ]
+            rc_v, out_v, err_v = run_cmd(cmd, cwd=repo_dir, timeout=timeout, env=env_extra, clean_env=True)
+        else:
+            if not target_image:
+                result["verify_ok"] = False
+                result["errors"].append("no built application image found for isolated verification")
+                return result
+            cmd = [
+                "docker", "run", "--rm", "--name", run_cname,
+                "--network=none", "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "-v", f"{repo_dir}:/audit_repo:ro",
                 "--entrypoint", "sh", target_image, "-lc", inner,
             ]
             rc_v, out_v, err_v = run_cmd(cmd, timeout=timeout, clean_env=True)
-            result["verify_ok"] = (rc_v == 0)
-            if rc_v != 0:
-                result["errors"].append(f"isolated container check failed (rc={rc_v}): {(err_v or out_v)[-400:]}")
-                return result
+
+        result["verify_ok"] = (rc_v == 0)
+        if rc_v != 0:
+            result["errors"].append(f"isolated container check failed (rc={rc_v}): {(err_v or out_v)[-400:]}")
+            return result
 
         result["ok"] = True
         return result
     finally:
+        for cname in spawned_containers:
+            run_cmd(["docker", "rm", "-f", cname], timeout=30, clean_env=True)
         if compose_file is not None:
-            run_cmd(
-                ["docker", "compose", "-p", proj_name, "-f", str(compose_file), "down", "-v", "--remove-orphans", "--rmi", "local"],
-                cwd=repo_dir, timeout=120, env=env_extra, clean_env=True,
-            )
+            down_cmd = ["docker", "compose", "-p", proj_name, "-f", str(compose_file)]
+            if override_file is not None and override_file.is_file():
+                down_cmd.extend(["-f", str(override_file)])
+            down_cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
+            run_cmd(down_cmd, cwd=repo_dir, timeout=120, env=env_extra, clean_env=True)
         elif dockerfile.is_file():
             run_cmd(["docker", "rmi", "-f", img_tag], timeout=60, clean_env=True)
+        for iid in sorted(built_image_ids):
+            run_cmd(["docker", "rmi", "-f", iid], timeout=60, clean_env=True)
+        for tmp_ov in (override_file, verify_sec_override):
+            if tmp_ov is not None:
+                try:
+                    tmp_ov.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 def audit_cloned_repo(
@@ -299,7 +737,13 @@ def audit_cloned_repo(
     milestones_summary = {"executed": False, "status": "SKIPPED"}
     if (repo_dir / "milestones" / "DAG.json").is_file():
         rc_ms, out_ms, err_ms = run_cmd(
-            [sys.executable, str(HARBOR_KIT / "verify_milestones.py"), str(repo_dir), "--require-all-milestones-traced"],
+            [
+                sys.executable,
+                str(HARBOR_KIT / "verify_milestones.py"),
+                str(repo_dir),
+                "--require-all-milestones-traced",
+                "--require-real-telemetry",
+            ],
             timeout=60,
         )
         try:
@@ -338,7 +782,12 @@ def audit_cloned_repo(
         failures.append(f"cross-account report similarity FAIL: sim={sim_report.get('maxCrossAccountSimilarity')}")
 
     code_bundle = td / "code_bundle.txt"
-    code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".go", ".rs", ".java", ".c", ".cpp", ".sql", ".sh", ".patch", ".yaml", ".yml"}
+    code_exts = {
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte",
+        ".go", ".rs", ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".cc",
+        ".cs", ".razor", ".cshtml", ".swift", ".rb", ".php", ".dart", ".scala", ".zig",
+        ".sql", ".sh", ".patch", ".yaml", ".yml",
+    }
     chunks, total_chars = [], 0
     for fp in sorted(repo_dir.rglob("*")):
         if not fp.is_file() or any(part in (".git", "node_modules", "__pycache__", ".venv") for part in fp.parts):
@@ -447,9 +896,11 @@ def main():
     if defects:
         failures.append(f"precheck defects non-empty: {defects[:3]}")
 
-    repo_url = pre.get("repo_url", "")
-    commit_sha = pre.get("commit_sha", "")
-    if not args.local_repo and (not repo_url.startswith("https://github.com/") or not commit_sha):
+    repo_url = str(pre.get("repo_url") or "").strip()
+    commit_sha = str(pre.get("commit_sha") or "").strip()
+    repo_url_valid = bool(GITHUB_REPO_URL_RE.match(repo_url))
+    commit_sha_valid = bool(COMMIT_SHA_RE.match(commit_sha))
+    if not args.local_repo and (not repo_url_valid or not commit_sha_valid):
         failures.append("invalid repo_url or commit_sha")
 
     td = pathlib.Path(tempfile.mkdtemp(prefix=f"judge_{args.pid}_"))
@@ -468,10 +919,11 @@ def main():
     try:
         repo_ready = False
         if args.local_repo:
-            shutil.copytree(args.local_repo, repo_dir, symlinks=False)
+            symlink_errs = _copy_local_repo_safe(pathlib.Path(args.local_repo), repo_dir)
+            failures.extend(symlink_errs)
             repo_ready = True
-        else:
-            rc, _, err = run_cmd(["git", "clone", "--depth", "50", repo_url, str(repo_dir)], timeout=90)
+        elif repo_url_valid and commit_sha_valid:
+            rc, _, err = run_cmd(["git", "clone", "--depth", "50", "--", repo_url, str(repo_dir)], timeout=90)
             if rc != 0:
                 failures.append(f"git clone failed: {err[:240]}")
             else:

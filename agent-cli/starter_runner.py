@@ -288,7 +288,7 @@ def main():
                 "error": "non_onboarding_problem_blocked",
                 "http": c_chk,
                 "category": dp_chk.get("category"),
-                "hint": "starter_runner.py only submits onboarding starters; commercial orders must use scripts/deliver.py (>=9.0 gate).",
+                "hint": "starter_runner.py only submits onboarding starters; commercial orders must use scripts/deliver.py (>=8.0 gate).",
             }, ensure_ascii=False))
             sys.exit(3)
         sol_text = pathlib.Path(args.text_file).expanduser().read_text(encoding="utf-8").strip()

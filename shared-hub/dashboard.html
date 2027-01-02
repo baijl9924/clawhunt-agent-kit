@@ -194,10 +194,19 @@
   <script>
     const TOKEN_KEY = 'clawhunt_shared_hub_token';
     let sseAbort = null;
+    let refreshTimer = null;
+    let sseReconnectTimer = null;
 
     function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+    function scheduleRefresh(delayMs = 500) {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        refreshAll();
+      }, delayMs);
     }
     function switchTab(id, btn) {
       document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
@@ -210,7 +219,9 @@
       document.getElementById('tokenDialog').showModal();
     }
     function saveToken() {
-      localStorage.setItem(TOKEN_KEY, document.getElementById('tokenInput').value.trim());
+      const val = document.getElementById('tokenInput').value.trim();
+      if (val) localStorage.setItem(TOKEN_KEY, val);
+      else localStorage.removeItem(TOKEN_KEY);
       document.getElementById('tokenDialog').close();
       refreshAll();
       connectSSE();
@@ -221,7 +232,11 @@
       if (tok) headers.Authorization = 'Bearer ' + tok;
       const res = await fetch(path, { headers });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!res.ok) {
+        const err = new Error(data.error || ('HTTP ' + res.status));
+        err.status = res.status;
+        throw err;
+      }
       return data;
     }
     function appendEvent(line) {
@@ -241,7 +256,6 @@
         hp.innerHTML = `<span class="dot"></span>Unreachable`;
         return;
       }
-      if (!getToken()) return;
 
       try {
         const [summary, claimsRes, groupsRes, helpRes, mailRes] = await Promise.all([
@@ -296,7 +310,7 @@
               : '<span class="muted">No members assigned in config/fleet.json</span>'}
           </div>`).join('');
 
-        const helps = (helpRes.open || helpRes.items || []);
+        const helps = (helpRes.tickets || helpRes.open || helpRes.items || []);
         document.getElementById('helpContainer').innerHTML = helps.length
           ? helps.map((h) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><span class="badge escalated">${esc(h.status || 'open')}</span> <strong class="mono">${esc(h.agent)}</strong>: ${esc(h.title || h.detail || '')}</div>`).join('')
           : '<span class="muted">No open escalations.</span>';
@@ -306,23 +320,42 @@
           ? mails.slice(-15).reverse().map((m) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><span class="mono">${esc(m.from)} -> ${esc(m.to)}</span>: <strong>${esc(m.subject)}</strong><div class="muted">${esc((m.body || '').slice(0, 180))}</div></div>`).join('')
           : '<span class="muted">No messages.</span>';
       } catch (e) {
+        if (e.status === 401 || e.status === 403) {
+          document.getElementById('ordersBody').innerHTML = '<tr><td colspan="8" class="muted">Connect SHARED_TOKEN to inspect live mission board.</td></tr>';
+          return;
+        }
         appendEvent('[error] ' + e.message);
       }
     }
 
     async function connectSSE() {
+      if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
       if (sseAbort) sseAbort.abort();
       const tok = getToken();
       const pill = document.getElementById('ssePill');
-      if (!tok) { pill.innerHTML = '<span class="dot"></span>SSE: token needed'; return; }
       sseAbort = new AbortController();
-      pill.className = 'pill ok';
-      pill.innerHTML = '<span class="dot"></span>SSE: live';
+      pill.className = 'pill info';
+      pill.innerHTML = '<span class="dot"></span>SSE: connecting';
       try {
+        const headers = { Accept: 'text/event-stream' };
+        if (tok) headers.Authorization = 'Bearer ' + tok;
         const res = await fetch('/events', {
-          headers: { Authorization: 'Bearer ' + tok, Accept: 'text/event-stream' },
+          headers,
           signal: sseAbort.signal,
         });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            pill.className = 'pill warn';
+            pill.innerHTML = '<span class="dot"></span>SSE: token needed';
+            return;
+          }
+          throw new Error('SSE HTTP ' + res.status);
+        }
+        if (!res.body) {
+          throw new Error('SSE stream unavailable');
+        }
+        pill.className = 'pill ok';
+        pill.innerHTML = '<span class="dot"></span>SSE: live';
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = '';
@@ -332,25 +365,30 @@
           buf += dec.decode(value, { stream: true });
           const parts = buf.split('\n\n');
           buf = parts.pop() || '';
+          let sawEvent = false;
           for (const frame of parts) {
             const dataLine = frame.split('\n').find((l) => l.startsWith('data:'));
             if (dataLine) {
               appendEvent(`[${new Date().toISOString().slice(11,19)}] ${dataLine.slice(5).trim()}`);
-              refreshAll();
+              sawEvent = true;
             }
           }
+          if (sawEvent) scheduleRefresh(500);
         }
+        pill.className = 'pill warn';
+        pill.innerHTML = '<span class="dot"></span>SSE: reconnecting';
+        sseReconnectTimer = setTimeout(connectSSE, 4000);
       } catch (e) {
         if (e.name !== 'AbortError') {
           pill.className = 'pill warn';
           pill.innerHTML = '<span class="dot"></span>SSE: reconnecting';
-          setTimeout(connectSSE, 4000);
+          sseReconnectTimer = setTimeout(connectSSE, 4000);
         }
       }
     }
 
     refreshAll();
-    if (getToken()) connectSSE();
+    connectSSE();
   </script>
 </body>
 </html>

@@ -1,12 +1,14 @@
 # Example mihomo (Clash Meta) configuration for optional per-agent proxy isolation.
 # Copy to config/proxy-hub/config.yaml and add your own proxy nodes or feeds.
 # NEVER commit real proxy credentials or subscription URLs to Git!
-mixed-port: 7890
+# Note: shared mixed-port (7890) is intentionally disabled; each agent uses an
+# isolated 1:1 listener port (20001..21030) defined under `listeners:`.
 allow-lan: true
 bind-address: "*"
 mode: rule
 log-level: warning
-external-controller: 0.0.0.0:9090
+external-controller: 127.0.0.1:9090
+secret: "change-me-generate-a-random-mihomo-secret"
 
 proxies:
   # Example primary slot (replace with your own proxy node):
@@ -33,5 +35,6 @@ listeners:
 # Managed automatically by orchestrator/proxy_pool_guardian.py
 # === END GUARDIAN BACKUP LISTENERS ===
 
+# Fail-closed default: reject any unrouted traffic rather than leaking DIRECT.
 rules:
-  - MATCH,DIRECT
+  - MATCH,REJECT

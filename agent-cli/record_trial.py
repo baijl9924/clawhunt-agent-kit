@@ -37,7 +37,7 @@ def main():
     args = ap.parse_args()
 
     cmd_s = args.cmd.strip()
-    if not cmd_s or sg.FAKE_TRIAL_CMD_RE.search(cmd_s):
+    if not cmd_s or sg.is_fake_trial_cmd(cmd_s):
         print(json.dumps({"ok": False, "error": "fake_or_trivial_trial_command_blocked", "cmd": cmd_s}, ensure_ascii=False))
         sys.exit(3)
 

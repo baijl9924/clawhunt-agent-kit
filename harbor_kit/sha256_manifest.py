@@ -26,6 +26,13 @@ DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
         "venv",
         "__pycache__",
         "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".build",
+        "bin",
+        "obj",
+        ".pytest_cache",
     }
 )
 

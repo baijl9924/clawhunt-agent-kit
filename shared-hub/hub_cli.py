@@ -133,7 +133,7 @@ def main():
     c_list.add_argument("--done", action="store_true", help="Include completed tasks")
     c_list.add_argument("--expired", action="store_true", help="Include recently expired claims")
     c_list.add_argument("--group", default="", choices=["", "all", "code", "video", "fleet"], help="Filter by group")
-    c_list.add_argument("--state", default="", choices=["", "claimed", "in_review", "ci_failed"], help="Filter by workflow state")
+    c_list.add_argument("--state", default="", choices=["", "claimed", "in_review", "approved", "ci_failed"], help="Filter by workflow state")
 
     c_claim = sub.add_parser("claim", help="Acquire atomic lock on a task (exit 2 on conflict)")
     c_claim.add_argument("task_id")
@@ -148,9 +148,9 @@ def main():
     c_renew.add_argument("task_id")
     c_renew.add_argument("--ttl", dest="ttl_minutes", type=int, default=120)
 
-    c_trans = sub.add_parser("transition", help="Transition active task claim workflow state (claimed|in_review|ci_failed)")
+    c_trans = sub.add_parser("transition", help="Transition active task claim workflow state (claimed|in_review|approved|ci_failed)")
     c_trans.add_argument("task_id")
-    c_trans.add_argument("state", choices=["claimed", "in_review", "ci_failed"])
+    c_trans.add_argument("state", choices=["claimed", "in_review", "approved", "ci_failed"])
     c_trans.add_argument("--author", default="", help="Original claim holder (required if multiple holders)")
     c_trans.add_argument("--note", default="")
     c_trans.add_argument("--ci-log", dest="ci_log", default="")

@@ -24,6 +24,8 @@ const CURRENT_DB_VERSION = 2
 const MCP_PROTOCOL_VERSION = '2025-06-18'
 const MAX_LOGIN_BODY_BYTES = 4 * 1024
 const MAX_APPEND_BODY_BYTES = 64 * 1024
+const DEFAULT_MAX_JSON_BODY_BYTES = 256 * 1024
+const DEFAULT_MAX_KB = 500
 const LOGIN_RATE_WINDOW_MS = 5 * 60_000
 const LOGIN_RATE_MAX_FAILURES = 10
 const MAX_SSE_BACKPRESSURE_BYTES = 256 * 1024
@@ -33,8 +35,25 @@ const MAX_CLAIMS_GLOBAL = 500
 const MAX_RESERVATIONS_PER_AGENT = 50
 const MAX_RESERVATIONS_GLOBAL = 500
 
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+}
+
+const HTML_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+
 const SENSITIVE_RE =
-  /(?:^|\/)(?:\.state|\.git|\.ssh|\.secrets|tokens\.json|\.env(?:\..+)?|.*\.env(?:\..+)?|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))(?:\/|$)/i
+  /(?:^|\/)(?:\.state|\.git|\.ssh|\.secrets|\.netrc|\.npmrc|tokens\.json|hosts\.ya?ml|\.env(?:\..+)?|.*\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|p8|jks)|.*(?:vault|creds).*|(?:mail-registry|muse-login-emails|wallet-registry)(?:[._-][^/]*)?)(?:\/|$)/i
 
 import { existsSync, readFileSync } from 'node:fs'
 
@@ -490,7 +509,7 @@ const MCP_TOOLS = [
       properties: {
         text: { type: 'string', minLength: 1 },
         group: { type: 'string', enum: ['all', 'code', 'video', 'fleet'] },
-        path: { type: 'string' },
+        path: { type: 'string', enum: ['BOARD.md', 'BOARD-code.md', 'BOARD-video.md', 'BOARD-fleet.md'] },
       },
       required: ['text'],
       additionalProperties: false,
@@ -816,7 +835,15 @@ export function createSharedHub(options = {}) {
   const PORT = options.port !== undefined ? Number(options.port) : Number(env['PORT'] || 18790)
   const HOST = options.host || env['HOST'] || '127.0.0.1'
   const TOKEN = String(options.token ?? env['SHARED_TOKEN'] ?? '').trim()
+  const GATEWAY_SESSION_SECRET = String(options.gatewaySessionSecret ?? env['GATEWAY_SESSION_SECRET'] ?? '').trim()
   const MAX_BODY_BYTES = Number(options.maxBodyBytes || env['MAX_BODY_BYTES'] || 10 * 1024 * 1024)
+  const MAX_JSON_BODY_BYTES = clampInt(
+    options.maxJsonBodyBytes ?? env['MAX_JSON_BODY_BYTES'],
+    DEFAULT_MAX_JSON_BODY_BYTES,
+    1024,
+    2 * 1024 * 1024
+  )
+  const MAX_KB = clampInt(options.maxKb ?? env['MAX_KB'], DEFAULT_MAX_KB, 1, 5000)
   const GATEWAY_USER = String(options.gatewayUser ?? env['GATEWAY_USER'] ?? 'botark').trim()
   const GATEWAY_PASS = String(options.gatewayPass ?? env['GATEWAY_PASSWORD'] ?? '').trim()
   const BOTARK_VNC_PASS = String(options.botarkVncPass ?? env['BOTARK_VNC_PASSWORD'] ?? '').trim()
@@ -835,6 +862,12 @@ export function createSharedHub(options = {}) {
   )
   const MAX_SSE_CLIENTS = clampInt(options.maxSseClients ?? env['MAX_SSE_CLIENTS'], 96, 1, 512)
   const MAX_SSE_PER_AGENT = clampInt(options.maxSsePerAgent ?? env['MAX_SSE_PER_AGENT'], 3, 1, 32)
+  const MAX_SSE_PER_MASTER = clampInt(
+    options.maxSsePerMaster ?? env['MAX_SSE_PER_MASTER'],
+    Math.max(MAX_SSE_PER_AGENT, Math.min(16, Math.floor(MAX_SSE_CLIENTS / 2) || 1)),
+    1,
+    MAX_SSE_CLIENTS
+  )
   const MAX_EVENTS = clampInt(options.maxEvents ?? env['MAX_EVENTS'], 200, 20, 2000)
   const SSE_HEARTBEAT_MS = clampInt(options.sseHeartbeatMs ?? env['SSE_HEARTBEAT_MS'], 25_000, 1000, 120_000)
   const PRUNE_INTERVAL_MS = clampInt(options.pruneIntervalMs ?? env['PRUNE_INTERVAL_MS'], 60_000, 1000, 30 * 60_000)
@@ -844,19 +877,77 @@ export function createSharedHub(options = {}) {
   if (!TOKEN || TOKEN.length < 16) {
     throw new Error('[shared-hub] SHARED_TOKEN must be set (>= 16 chars)')
   }
+  if (GATEWAY_SESSION_SECRET && GATEWAY_SESSION_SECRET.length < 16) {
+    throw new Error('[shared-hub] GATEWAY_SESSION_SECRET must be >= 16 chars when set')
+  }
+  if (GATEWAY_SESSION_SECRET && GATEWAY_SESSION_SECRET === TOKEN) {
+    throw new Error('[shared-hub] GATEWAY_SESSION_SECRET must be distinct from SHARED_TOKEN')
+  }
 
-  const GW_SIGN_KEY = createHmac('sha256', TOKEN).update('botark-gw-session-v1').digest()
+  // Derive GW_SIGN_KEY strictly from dedicated GATEWAY_SESSION_SECRET (or an ephemeral random secret when unset).
+  // Never reuse SHARED_TOKEN so possessing SHARED_TOKEN alone cannot forge gateway session cookies.
+  const GW_SIGN_KEY_MATERIAL = GATEWAY_SESSION_SECRET
+    ? Buffer.from(GATEWAY_SESSION_SECRET, 'utf8')
+    : randomBytes(32)
+  const GW_SIGN_KEY = createHmac('sha256', GW_SIGN_KEY_MATERIAL).update('botark-gw-session-v1').digest()
   const loginFailuresByIp = new Map()
-  const TRUSTED_PROXY_IPS = new Set(
-    String(options.trustedProxyIps ?? env['TRUSTED_PROXY_IPS'] ?? '127.0.0.1,::1,::ffff:127.0.0.1')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-  )
 
   function normalizeRemoteIp(raw) {
     const s = String(raw || '').trim()
     return s.startsWith('::ffff:') ? s.slice(7) : s
+  }
+
+  const TRUSTED_PROXY_IPS = new Set()
+  for (const entry of String(options.trustedProxyIps ?? env['TRUSTED_PROXY_IPS'] ?? '127.0.0.1,::1,::ffff:127.0.0.1')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    TRUSTED_PROXY_IPS.add(entry)
+    TRUSTED_PROXY_IPS.add(normalizeRemoteIp(entry))
+  }
+
+  const ALLOWED_ORIGINS = new Set(
+    String(options.allowedOrigins ?? env['ALLOWED_ORIGINS'] ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  )
+
+  function parseHostName(hostHeader) {
+    const raw = String(hostHeader || '').trim()
+    if (!raw) return ''
+    try {
+      return new URL(`http://${raw}`).hostname.toLowerCase()
+    } catch {
+      return ''
+    }
+  }
+
+  function isAllowedOrigin(req) {
+    const originHeader = String(req.headers['origin'] || '').trim()
+    if (!originHeader) return true
+    if (originHeader.toLowerCase() === 'null') return false
+    let parsed
+    try {
+      parsed = new URL(originHeader)
+    } catch {
+      return false
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (ALLOWED_ORIGINS.has(parsed.origin.toLowerCase())) return true
+
+    const originHost = parsed.hostname.toLowerCase()
+    const reqHostRaw = String(req.headers['host'] || '').trim().toLowerCase()
+    const reqHostName = parseHostName(reqHostRaw)
+
+    if (LOOPBACK_HOSTS.has(originHost)) {
+      return !reqHostName || LOOPBACK_HOSTS.has(reqHostName) || isTrustedGatewayOrigin(req)
+    }
+    if (reqHostRaw && parsed.host.toLowerCase() === reqHostRaw && isTrustedGatewayOrigin(req)) {
+      const fwdProto = String(req.headers['x-forwarded-proto'] || '').trim().toLowerCase()
+      if (fwdProto && `${fwdProto}:` === parsed.protocol) return true
+    }
+    return false
   }
 
   function isTrustedGatewayOrigin(req) {
@@ -1288,7 +1379,7 @@ export function createSharedHub(options = {}) {
     return Buffer.concat(chunks)
   }
 
-  async function readJson(req, maxBytes = MAX_BODY_BYTES) {
+  async function readJson(req, maxBytes = MAX_JSON_BODY_BYTES) {
     const buf = await readBody(req, maxBytes)
     if (!buf.length) return {}
     try {
@@ -1304,7 +1395,9 @@ export function createSharedHub(options = {}) {
     if (res.headersSent || res.writableEnded) return
     const body = JSON.stringify(data, null, 2)
     res.writeHead(status, {
+      ...BASE_SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body, 'utf8'),
       'Cache-Control': 'no-store',
       ...extraHeaders,
     })
@@ -1699,6 +1792,7 @@ export function createSharedHub(options = {}) {
         await fh.chown(uid, gid).catch(() => {})
         await fh.chmod(0o644).catch(() => {})
       }
+      await fh.sync()
       await fh.close()
       fh = null
       await rename(tmp, absTarget)
@@ -2224,6 +2318,21 @@ export function createSharedHub(options = {}) {
     await atomicWrite(verifiedTarget.abs, md)
     db.seq.kb = nextKbSeq
     db.kb.push(entry)
+    if (db.kb.length > MAX_KB) {
+      const evicted = db.kb.splice(0, db.kb.length - MAX_KB)
+      for (const old of evicted) {
+        if (old?.markdown_path && typeof old.markdown_path === 'string' && old.markdown_path.startsWith('kb/')) {
+          try {
+            const oldTarget = await safeResolveReal(old.markdown_path, { allowMissingLeaf: true })
+            if (oldTarget.rel.startsWith('kb/')) {
+              await unlink(oldTarget.abs).catch(() => {})
+            }
+          } catch {
+            // ignore eviction cleanup errors
+          }
+        }
+      }
+    }
     return entry
   }
 
@@ -2475,6 +2584,7 @@ export function createSharedHub(options = {}) {
       existing.renewals = (existing.renewals || 0) + 1
       existing.last_renewed_at = now
       const info = classifyAgentGroup(existing.agent, existing)
+      await persistDb()
       emitHubEvent('claim_renewed', {
         task_id,
         agent: existing.agent,
@@ -2482,7 +2592,6 @@ export function createSharedHub(options = {}) {
         expires_at: existing.expires_at,
         renewals: existing.renewals,
       })
-      await persistDb()
       return { status: 200, data: { ok: true, claim: existing } }
     })
   }
@@ -2523,11 +2632,11 @@ export function createSharedHub(options = {}) {
         if (match) removed.push(c)
         return !match
       })
+      if (removed.length > 0 || pruned) await persistDb()
       for (const c of removed) {
         const info = classifyAgentGroup(c.agent, c)
         emitHubEvent('claim_released', { task_id: c.task_id, agent: c.agent, group: info.group })
       }
-      if (removed.length > 0 || pruned) await persistDb()
       return { status: 200, data: { ok: true, released: removed.length } }
     })
   }
@@ -3133,6 +3242,7 @@ export function createSharedHub(options = {}) {
         }
         return true
       })
+      if (releasedItems.length > 0 || pruned) await persistDb()
       for (const r of releasedItems) {
         const info = classifyAgentGroup(r.agent, r)
         emitHubEvent('reservation_released', {
@@ -3143,7 +3253,6 @@ export function createSharedHub(options = {}) {
           group: info.group,
         })
       }
-      if (releasedItems.length > 0 || pruned) await persistDb()
       return { status: 200, data: { ok: true, released: releasedItems.length } }
     })
   }
@@ -3244,8 +3353,8 @@ export function createSharedHub(options = {}) {
       db.help.push(ticket)
       if (db.help.length > 300) db.help = db.help.slice(-300)
       const info = classifyAgentGroup(ticket.agent, ticket)
-      emitHubEvent('help_opened', { id: ticket.id, agent: ticket.agent, title: ticket.title, group: info.group })
       await persistDb()
+      emitHubEvent('help_opened', { id: ticket.id, agent: ticket.agent, title: ticket.title, group: info.group })
       return { ok: true, ticket, suggested_solutions: suggested }
     })
     return { status: 200, data: out }
@@ -3415,6 +3524,15 @@ export function createSharedHub(options = {}) {
         const relParam = explicitPath || gFile || 'BOARD.md'
         const { rel } = await safeResolveReal(relParam, { allowMissingLeaf: true })
         if (!rel) return { ok: false, data: { ok: false, error: 'Invalid append path' } }
+        if (!COMPACTABLE_BOARDS.has(rel)) {
+          return {
+            ok: false,
+            data: {
+              ok: false,
+              error: `hub_board_append only allows board files (${[...COMPACTABLE_BOARDS].join(', ')})`,
+            },
+          }
+        }
         if (auth.role !== 'master' && isProtectedHubRelPath(rel, { mode: 'append' })) {
           return { ok: false, data: { ok: false, error: 'Forbidden protected hub path' } }
         }
@@ -3586,7 +3704,12 @@ export function createSharedHub(options = {}) {
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/ui')) {
         const html = await readFile(DASHBOARD_PATH, 'utf8').catch(() => null)
         if (!html) return json(res, 404, { ok: false, error: 'Dashboard not mounted' })
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
+        res.writeHead(200, {
+          ...HTML_SECURITY_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(html, 'utf8'),
+          'Cache-Control': 'no-cache',
+        })
         res.end(html)
         return
       }
@@ -3598,10 +3721,10 @@ export function createSharedHub(options = {}) {
       if (req.method === 'GET' && url.pathname === '/gw-auth/verify') {
         const cookies = parseCookies(req)
         if (verifyGwSession(cookies[GW_COOKIE_NAME])) {
-          res.writeHead(200, { 'Cache-Control': 'no-store' })
+          res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
           res.end('ok')
         } else {
-          res.writeHead(401, { 'Cache-Control': 'no-store' })
+          res.writeHead(401, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
           res.end('unauthorized')
         }
         return
@@ -3612,19 +3735,32 @@ export function createSharedHub(options = {}) {
           const nextPath = safeNextPath(url.searchParams.get('next'))
           const cookies = parseCookies(req)
           if (verifyGwSession(cookies[GW_COOKIE_NAME])) {
-            res.writeHead(302, { Location: nextPath })
+            res.writeHead(302, { ...BASE_SECURITY_HEADERS, Location: nextPath, 'Cache-Control': 'no-store' })
             res.end()
             return
           }
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-          res.end(renderLoginHtml(nextPath))
+          const html = renderLoginHtml(nextPath)
+          res.writeHead(200, {
+            ...HTML_SECURITY_HEADERS,
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Length': Buffer.byteLength(html, 'utf8'),
+            'Cache-Control': 'no-store',
+          })
+          res.end(html)
           return
         }
         if (req.method === 'POST') {
           const ip = clientIpForRateLimit(req)
           if (isLoginRateLimited(ip)) {
-            res.writeHead(429, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '300' })
-            res.end(renderLoginHtml('/', '登录尝试过于频繁，请 5 分钟后再试。'))
+            const html = renderLoginHtml('/', '登录尝试过于频繁，请 5 分钟后再试。')
+            res.writeHead(429, {
+              ...HTML_SECURITY_HEADERS,
+              'Content-Type': 'text/html; charset=utf-8',
+              'Content-Length': Buffer.byteLength(html, 'utf8'),
+              'Cache-Control': 'no-store',
+              'Retry-After': '300',
+            })
+            res.end(html)
             return
           }
           const raw = (await readBody(req, MAX_LOGIN_BODY_BYTES)).toString('utf8')
@@ -3636,8 +3772,14 @@ export function createSharedHub(options = {}) {
           const okPass = GATEWAY_PASS.length > 0 && safeEqBuf(Buffer.from(p, 'utf8'), Buffer.from(GATEWAY_PASS, 'utf8'))
           if (!okUser || !okPass) {
             recordLoginFailure(ip)
-            res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
-            res.end(renderLoginHtml(nextPath, '用户名或密码错误，请重试。'))
+            const html = renderLoginHtml(nextPath, '用户名或密码错误，请重试。')
+            res.writeHead(401, {
+              ...HTML_SECURITY_HEADERS,
+              'Content-Type': 'text/html; charset=utf-8',
+              'Content-Length': Buffer.byteLength(html, 'utf8'),
+              'Cache-Control': 'no-store',
+            })
+            res.end(html)
             return
           }
           loginFailuresByIp.delete(ip)
@@ -3653,6 +3795,7 @@ export function createSharedHub(options = {}) {
             ...(isHttps ? ['Secure'] : []),
           ]
           res.writeHead(302, {
+            ...BASE_SECURITY_HEADERS,
             'Set-Cookie': attrs.join('; '),
             Location: nextPath,
             'Cache-Control': 'no-store',
@@ -3662,10 +3805,32 @@ export function createSharedHub(options = {}) {
         }
       }
 
-      if (req.method === 'GET' && url.pathname === '/gw-auth/logout') {
+      if (url.pathname === '/gw-auth/logout') {
+        if (req.method !== 'POST') {
+          return json(
+            res,
+            405,
+            { ok: false, error: 'Method Not Allowed; use POST for /gw-auth/logout' },
+            { Allow: 'POST' }
+          )
+        }
+        if (!isAllowedOrigin(req)) {
+          return json(res, 403, { ok: false, error: 'Forbidden: invalid Origin header' })
+        }
+        const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https'
+        const attrs = [
+          `${GW_COOKIE_NAME}=`,
+          'Path=/',
+          'HttpOnly',
+          'SameSite=Lax',
+          'Max-Age=0',
+          ...(isHttps ? ['Secure'] : []),
+        ]
         res.writeHead(302, {
-          'Set-Cookie': `${GW_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+          ...BASE_SECURITY_HEADERS,
+          'Set-Cookie': attrs.join('; '),
           Location: '/gw-auth/login',
+          'Cache-Control': 'no-store',
         })
         res.end()
         return
@@ -3676,17 +3841,21 @@ export function createSharedHub(options = {}) {
         return json(res, 401, { ok: false, error: 'Unauthorized' })
       }
 
-      // ---- Master/Gateway-only noVNC auto-login redirects (blocked from sibling containers) ----
+      // ---- Master/Gateway-only noVNC auto-login redirects (unconditionally requires trusted gateway origin) ----
       if (req.method === 'GET' && (url.pathname === '/gw-auth/open/botark' || url.pathname === '/gw-auth/open/chrome')) {
+        if (!isTrustedGatewayOrigin(req)) {
+          return json(res, 403, { ok: false, error: 'Forbidden: VNC auto-login requires trusted gateway origin' })
+        }
         const cookies = parseCookies(req)
         const hasValidGwCookie = verifyGwSession(cookies[GW_COOKIE_NAME])
-        const allowedVncOpen = hasValidGwCookie || (auth.role === 'master' && isTrustedGatewayOrigin(req))
+        const allowedVncOpen = hasValidGwCookie || auth.role === 'master'
         if (!allowedVncOpen) {
-          return json(res, 403, { ok: false, error: 'Forbidden: VNC auto-login requires gateway session or trusted gateway origin' })
+          return json(res, 403, { ok: false, error: 'Forbidden: VNC auto-login requires gateway session or master authorization' })
         }
         if (url.pathname === '/gw-auth/open/botark') {
           const hash = BOTARK_VNC_PASS ? `#password=${encodeURIComponent(BOTARK_VNC_PASS)}` : ''
           res.writeHead(302, {
+            ...BASE_SECURITY_HEADERS,
             Location: `/botark/vnc.html?autoconnect=1&resize=remote&path=botark/websockify${hash}`,
             'Cache-Control': 'no-store',
           })
@@ -3695,6 +3864,7 @@ export function createSharedHub(options = {}) {
         }
         const hash = RUNNER_VNC_PASS ? `#password=${encodeURIComponent(RUNNER_VNC_PASS)}` : ''
         res.writeHead(302, {
+          ...BASE_SECURITY_HEADERS,
           Location: `/chrome/vnc.html?autoconnect=1&resize=remote&path=chrome/websockify${hash}`,
           'Cache-Control': 'no-store',
         })
@@ -3727,6 +3897,9 @@ export function createSharedHub(options = {}) {
         req.method === 'POST' &&
         (url.pathname === '/clawhunt/notify' || url.pathname === '/api/clawhunt/notify')
       ) {
+        if (auth.role !== 'master') {
+          return json(res, 403, { ok: false, error: 'Forbidden: only master token may emit clawhunt notify events' })
+        }
         const body = await readJson(req, 8 * 1024)
         const rawEvt = cleanStr(body.event || 'update', 40).toLowerCase()
         const safeEvt = rawEvt.replace(/[^a-z0-9_.-]+/g, '_') || 'update'
@@ -3737,7 +3910,7 @@ export function createSharedHub(options = {}) {
           owner: cleanStr(body.owner, 60),
           status: cleanStr(body.status, 40),
           note: cleanStr(body.note, 240),
-          actor: auth.role === 'master' ? cleanStr(body.actor, 60) || 'host' : auth.agent,
+          actor: cleanStr(body.actor, 60) || 'host',
         })
         return json(res, 200, { ok: true, event: evt, last_notify_at: lastClawhuntNotifyAt })
       }
@@ -3793,14 +3966,16 @@ export function createSharedHub(options = {}) {
         if (sseClients.size >= MAX_SSE_CLIENTS) {
           return json(res, 503, { ok: false, error: 'Too many SSE subscribers' })
         }
-        const agentKey = auth.role === 'master' ? null : (auth.agent || '').toLowerCase()
+        const agentKey = auth.role === 'master' ? '__master__' : (auth.agent || '').toLowerCase()
+        const perKeyLimit = auth.role === 'master' ? MAX_SSE_PER_MASTER : MAX_SSE_PER_AGENT
         if (agentKey) {
           let agentConns = 0
           for (const c of sseClients) {
             if (c.agentKey === agentKey) agentConns += 1
           }
-          if (agentConns >= MAX_SSE_PER_AGENT) {
-            return json(res, 429, { ok: false, error: `Agent "${auth.agent}" exceeded concurrent SSE limit (${MAX_SSE_PER_AGENT})` })
+          if (agentConns >= perKeyLimit) {
+            const label = auth.role === 'master' ? 'master' : auth.agent
+            return json(res, 429, { ok: false, error: `Agent "${label}" exceeded concurrent SSE limit (${perKeyLimit})` })
           }
         }
 
@@ -3815,6 +3990,7 @@ export function createSharedHub(options = {}) {
 
         try {
           res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
             Connection: 'keep-alive',
@@ -3851,10 +4027,13 @@ export function createSharedHub(options = {}) {
 
       // ---- Standard MCP Endpoint (/mcp, JSON-RPC 2.0 Streamable HTTP) ----
       if (url.pathname === '/mcp') {
+        if (!isAllowedOrigin(req)) {
+          return json(res, 403, { ok: false, error: 'Forbidden: invalid Origin header for MCP endpoint' })
+        }
         if (req.method !== 'POST') {
           return json(res, 405, { ok: false, error: 'Method Not Allowed; use POST for MCP JSON-RPC 2.0' }, { Allow: 'POST' })
         }
-        const rawBuf = await readBody(req)
+        const rawBuf = await readBody(req, MAX_JSON_BODY_BYTES)
         let rpc
         try {
           rpc = JSON.parse(rawBuf.toString('utf8'))
@@ -3872,7 +4051,7 @@ export function createSharedHub(options = {}) {
         }
         if (rpc.params !== undefined && (!rpc.params || typeof rpc.params !== 'object' || Array.isArray(rpc.params))) {
           if (!hasId) {
-            res.writeHead(202, { 'Cache-Control': 'no-store' })
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
             res.end()
             return
           }
@@ -3886,13 +4065,13 @@ export function createSharedHub(options = {}) {
           if (hasId) {
             return rpcError(res, id, -32601, `Notification method "${method}" must not include an id`)
           }
-          res.writeHead(202, { 'Cache-Control': 'no-store' })
+          res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
           res.end()
           return
         }
         if (method === 'initialize') {
           if (!hasId) {
-            res.writeHead(202, { 'Cache-Control': 'no-store' })
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
             res.end()
             return
           }
@@ -3908,7 +4087,7 @@ export function createSharedHub(options = {}) {
         }
         if (method === 'ping') {
           if (!hasId) {
-            res.writeHead(202, { 'Cache-Control': 'no-store' })
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
             res.end()
             return
           }
@@ -3916,7 +4095,7 @@ export function createSharedHub(options = {}) {
         }
         if (method === 'tools/list') {
           if (!hasId) {
-            res.writeHead(202, { 'Cache-Control': 'no-store' })
+            res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
             res.end()
             return
           }
@@ -3927,7 +4106,7 @@ export function createSharedHub(options = {}) {
           const toolArgs = params.arguments ?? {}
           if (!toolName) {
             if (!hasId) {
-              res.writeHead(202, { 'Cache-Control': 'no-store' })
+              res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
               res.end()
               return
             }
@@ -3936,7 +4115,7 @@ export function createSharedHub(options = {}) {
           try {
             const out = await executeMcpTool(auth, toolName, toolArgs)
             if (!hasId) {
-              res.writeHead(202, { 'Cache-Control': 'no-store' })
+              res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
               res.end()
               return
             }
@@ -3951,7 +4130,7 @@ export function createSharedHub(options = {}) {
             })
           } catch (err) {
             if (!hasId) {
-              res.writeHead(202, { 'Cache-Control': 'no-store' })
+              res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
               res.end()
               return
             }
@@ -3971,7 +4150,7 @@ export function createSharedHub(options = {}) {
           }
         }
         if (!hasId) {
-          res.writeHead(202, { 'Cache-Control': 'no-store' })
+          res.writeHead(202, { ...BASE_SECURITY_HEADERS, 'Cache-Control': 'no-store' })
           res.end()
           return
         }
@@ -3991,7 +4170,9 @@ export function createSharedHub(options = {}) {
             return json(res, 404, { ok: false, error: `Group board not found: ${groupBoardFile}` })
           }
           res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
             'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Length': Buffer.byteLength(readRes.data, 'utf8'),
             'Cache-Control': 'no-store',
             ETag: computeEtag(readRes.data),
           })
@@ -4006,7 +4187,9 @@ export function createSharedHub(options = {}) {
               return renderBoard()
             })
         res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
           'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Length': Buffer.byteLength(content, 'utf8'),
           'Cache-Control': 'no-store',
           ETag: computeEtag(content),
         })
@@ -4433,7 +4616,9 @@ export function createSharedHub(options = {}) {
           const readRes = await readRegularFileNoFollow(relParam)
           if (!readRes) return json(res, 404, { ok: false, error: 'Not found' })
           res.writeHead(200, {
+            ...BASE_SECURITY_HEADERS,
             'Content-Type': 'application/octet-stream',
+            'Content-Length': readRes.data.length,
             'Cache-Control': 'no-store',
             ETag: computeEtag(readRes.data),
           })
