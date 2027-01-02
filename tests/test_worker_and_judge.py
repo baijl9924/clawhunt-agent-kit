@@ -378,6 +378,57 @@ class TestWorkerTransportAndJudge(unittest.TestCase):
         self.assertIn("--expected-gh-user builder-gh --mode precheck", latest_prompt)
         self.assertIn("--expected-gh-user builder-gh --mode submit", latest_prompt)
 
+    def test_monitor_and_judge_sweep_multi_fleet_regressions(self):
+        sys.path.insert(0, str(ORCH))
+        import bid_progress_monitor as bpm
+        import fleet_patrol_sweep as fps
+
+        # 1. Escalation filtering drops foreign-fleet accounts on shared hubs
+        agents = [{"slug": "worker-01", "accountId": "acct-a", "botId": "bot-a"}]
+        raw_escs = [
+            {"accountId": "acct-a", "botId": "bot-a", "reason": "own_alert"},
+            {"accountId": "acct-other", "botId": "bot-other", "reason": "foreign_alert"},
+        ]
+        filtered = bpm.filter_fleet_escalations(raw_escs, agents)
+        self.assertEqual([e["accountId"] for e in filtered], ["acct-a"])
+
+        # 2. Fleet patrol resolves prefixed unified-hub group names
+        by_g = {
+            "RegionA · General Fleet": {"alive": 20, "total": 20, "gateway_degraded": 0, "dead_total": 0},
+            "RegionA · Reserve": {"alive": 0, "total": 20, "dead_total": 20},
+        }
+        aname, gf, rname, res = fps._resolve_group_stats(by_g)
+        self.assertEqual(aname, "RegionA · General Fleet")
+        self.assertEqual(gf["alive"], 20)
+        self.assertEqual(rname, "RegionA · Reserve")
+        self.assertEqual(res["dead_total"], 20)
+
+        # 3. judge_sweep indexes orders by (slug, pid) so same-agent multi-orders never collide
+        ws_sec = self.root / "workspaces" / "agent-01" / ".secrets"
+        ws_sec.mkdir(parents=True, exist_ok=True)
+        (ws_sec / "delivery_receipt_30001.json").write_text(
+            json.dumps({"submitted": True, "submit_http": 200, "repo_url": "https://github.com/example/r1", "commit_sha": "aaa1111"}),
+            encoding="utf-8",
+        )
+        (ws_sec / "precheck_30002.json").write_text(
+            json.dumps({"precheck_ok": True, "precheck_http": 200, "commit_sha": "bbb2222", "critic": {"score": 9.1}, "defects": []}),
+            encoding="utf-8",
+        )
+        board_multi = self.root / "board_multi.json"
+        board_multi.write_text(json.dumps({
+            "orders": [
+                {"slug": "agent-01", "accountId": "agent-01", "agent": "BuilderAlpha", "pid": 30001, "price_usd": 50, "dir_name": "d1", "repo_name": "r1", "status": "building"},
+                {"slug": "agent-01", "accountId": "agent-01", "agent": "BuilderAlpha", "pid": 30002, "price_usd": 80, "dir_name": "d2", "repo_name": "r2", "status": "building"},
+            ]
+        }), encoding="utf-8")
+        p_sw = self.run_py(ORCH / "judge_sweep.py", "--board", str(board_multi), "--dry-run")
+        self.assertEqual(p_sw.returncode, 0, p_sw.stdout + p_sw.stderr)
+        updated = json.loads(board_multi.read_text(encoding="utf-8"))
+        by_pid = {int(o["pid"]): o for o in updated["orders"]}
+        self.assertEqual(by_pid[30001]["status"], "submitted")
+        self.assertEqual(by_pid[30002]["status"], "building")
+        self.assertIn("READY_FOR_JUDGE(score=9.1,sha=bbb2222)", p_sw.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -68,7 +68,11 @@ def main():
         if not args.quiet_idle:
             print(f"=== SWEEP IDLE ({len(orders)} total orders, 0 active) ===")
         return
-    by_slug = {o["slug"]: o for o in orders}
+    by_key = {
+        (o["slug"], int(o["pid"])): o
+        for o in orders
+        if isinstance(o, dict) and o.get("slug") and o.get("pid") is not None
+    }
 
     with ThreadPoolExecutor(max_workers=4) as ex:
         probes = list(ex.map(probe_order, active_orders))
@@ -78,7 +82,7 @@ def main():
     changed = False
 
     for p in probes:
-        o = by_slug[p["slug"]]
+        o = by_key[(p["slug"], int(p["pid"]))]
         pid, aid, st = int(o["pid"]), o["accountId"], p["state"]
 
         if st == "submitted":

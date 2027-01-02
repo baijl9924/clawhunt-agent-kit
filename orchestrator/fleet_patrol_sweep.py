@@ -43,6 +43,60 @@ def _load_optional_json(path: pathlib.Path):
         return None
 
 
+def _resolve_health_paths() -> tuple[pathlib.Path, pathlib.Path]:
+    proxy_raw = common.get_setting("PROXY_POOL_STATE_PATH", "")
+    pph_path = (
+        common.resolve_project_path(proxy_raw)
+        if proxy_raw
+        else (common.STATE_DIR / "proxy-pool-health.json")
+    )
+    acct_raw = (
+        common.get_setting("MUSE_ACCOUNT_HEALTH_PATH", "")
+        or common.get_setting("ACCOUNT_HEALTH_STATE_PATH", "")
+    )
+    if acct_raw:
+        acct_path = common.resolve_project_path(acct_raw)
+    else:
+        default_acct = common.STATE_DIR / "agent-account-health.json"
+        alt_acct = common.STATE_DIR / "muse-account-health.json"
+        acct_path = default_acct if default_acct.is_file() or not alt_acct.is_file() else alt_acct
+    return acct_path, pph_path
+
+
+def _resolve_group_stats(
+    by_g: dict,
+    active_pref: str = "",
+    reserve_pref: str = "",
+) -> tuple[str, dict, str, dict]:
+    active_name = active_pref or "General Fleet"
+    gf = {}
+    if active_pref and active_pref in by_g:
+        active_name, gf = active_pref, by_g[active_pref] or {}
+    elif "General Fleet" in by_g:
+        active_name, gf = "General Fleet", by_g["General Fleet"] or {}
+    else:
+        for k, v in by_g.items():
+            if str(k).endswith("General Fleet"):
+                active_name, gf = str(k), v or {}
+                break
+
+    prefix = active_name.split(" · ", 1)[0] + " · " if " · " in active_name else ""
+    reserve_name = reserve_pref or (f"{prefix}Reserve" if prefix else "Reserve")
+    res = {}
+    if reserve_pref and reserve_pref in by_g:
+        reserve_name, res = reserve_pref, by_g[reserve_pref] or {}
+    elif prefix and f"{prefix}Reserve" in by_g:
+        reserve_name, res = f"{prefix}Reserve", by_g[f"{prefix}Reserve"] or {}
+    elif "Reserve" in by_g:
+        reserve_name, res = "Reserve", by_g["Reserve"] or {}
+    else:
+        for k, v in by_g.items():
+            if str(k).endswith("Reserve"):
+                reserve_name, res = str(k), v or {}
+                break
+    return active_name, gf, reserve_name, res
+
+
 def _render_markdown_report(out: dict, acct_health: dict | None, proxy_health: dict | None) -> str:
     now_utc = datetime.fromisoformat(out["generated_at_utc"])
     now_cst = now_utc.astimezone(CST)
@@ -149,12 +203,13 @@ def _render_markdown_report(out: dict, acct_health: dict | None, proxy_health: d
     if isinstance(acct_health, dict):
         ah_sum = acct_health.get("summary") or {}
         by_g = ah_sum.get("by_group") or {}
-        gf = by_g.get("General Fleet") or {}
-        res = by_g.get("Reserve") or {}
+        active_pref = common.get_setting("FLEET_ACTIVE_GROUP", "")
+        reserve_pref = common.get_setting("FLEET_RESERVE_GROUP", "")
+        active_name, gf, reserve_name, res = _resolve_group_stats(by_g, active_pref, reserve_pref)
         lines.append(
             f"- **Muse Accounts** (updated `{acct_health.get('updated_at_utc')}`): "
-            f"General Fleet `{gf.get('alive', 0)}/{gf.get('total', 0)}` alive (`{gf.get('gateway_degraded', 0)}` degraded, `{gf.get('dead_total', 0)}` dead) | "
-            f"Reserve `{res.get('alive', 0)}/{res.get('total', 0)}` alive"
+            f"{active_name} `{gf.get('alive', 0)}/{gf.get('total', 0)}` alive (`{gf.get('gateway_degraded', 0)}` degraded, `{gf.get('dead_total', 0)}` dead) | "
+            f"{reserve_name} `{res.get('alive', 0)}/{res.get('total', 0)}` alive (`{res.get('dead_total', 0)}` dead)"
         )
     if isinstance(proxy_health, dict):
         ph = proxy_health.get("port_health") or {}
@@ -166,7 +221,7 @@ def _render_markdown_report(out: dict, acct_health: dict | None, proxy_health: d
 
 def main():
     p_ip = ""
-    for cname in [os.environ.get("PROXY_HUB_CONTAINER", ""), "clawhunt-proxy-hub", "proxy-hub"]:
+    for cname in [common.get_setting("PROXY_HUB_CONTAINER", ""), "clawhunt-proxy-hub", "proxy-hub"]:
         if not cname:
             continue
         p_ip = subprocess.run(
@@ -179,12 +234,15 @@ def main():
 
     doc = common.load_fleet_doc()
     agents = [a for a in (doc.get("agents") or []) if isinstance(a, dict)]
-    pph_path = common.resolve_project_path(os.environ.get("PROXY_POOL_STATE_PATH") or (common.STATE_DIR / "proxy-pool-health.json"))
+    acct_health_path, pph_path = _resolve_health_paths()
     pph = _load_optional_json(pph_path) or {}
     live_ports = {}
     for p_str, info in (pph.get("port_health") or {}).items():
-        if isinstance(info, dict) and info.get("assigned") and info.get("ok"):
-            live_ports[info["assigned"]] = int(info.get("port") or p_str)
+        if isinstance(info, dict) and info.get("assigned"):
+            aid = info["assigned"]
+            port_num = int(info.get("port") or p_str)
+            if info.get("ok") or aid not in live_ports:
+                live_ports[aid] = port_num
 
     def _run(a):
         slug = a["slug"]
@@ -365,8 +423,8 @@ def main():
     out_p.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.chmod(out_p, 0o600)
 
-    acct_health = _load_optional_json(common.STATE_DIR / "agent-account-health.json")
-    proxy_health = _load_optional_json(common.STATE_DIR / "proxy-pool-health.json")
+    acct_health = _load_optional_json(acct_health_path)
+    proxy_health = _load_optional_json(pph_path)
     report_p = common.STATE_DIR / "FLEET_REPORT_LATEST.md"
     report_p.write_text(_render_markdown_report(out, acct_health, proxy_health), encoding="utf-8")
 

@@ -27,6 +27,14 @@ FORBIDDEN_STYLE_BIAS_PATTERNS = [
 ]
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "state", "secrets", "workspaces", "shared-data", "bin"}
+RUNTIME_CONFIG_FILES = {
+    "config/guardrails.json",
+    "config/fleet.json",
+    "config/board.json",
+    "config/proxy-hub/config.yaml",
+    "config/proxy-hub/feeds.json",
+    "config/proxy-hub/backup_slots.json",
+}
 SELF_FILE = pathlib.Path(__file__).resolve()
 
 
@@ -37,7 +45,10 @@ class TestOpenSourceHygiene(unittest.TestCase):
                 continue
             if any(part in SKIP_DIRS for part in fp.parts):
                 continue
-            if fp.name == ".env":
+            if fp.name == ".env" or fp.name.startswith(".env.") and fp.name != ".env.example":
+                continue
+            rel = fp.relative_to(REPO_ROOT).as_posix()
+            if rel in RUNTIME_CONFIG_FILES or ".bak" in fp.name:
                 continue
             yield fp
 

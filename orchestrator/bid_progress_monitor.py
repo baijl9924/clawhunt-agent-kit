@@ -60,6 +60,27 @@ def _summarize_bid_result(doc: dict | None):
     return None
 
 
+def filter_fleet_escalations(escalations: list, agents: list) -> list:
+    """Keep only escalations belonging to accounts declared in the current fleet."""
+    if not escalations or not agents:
+        return list(escalations or [])
+    aids = {str(a.get("accountId") or "").strip() for a in agents if isinstance(a, dict) and a.get("accountId")}
+    slugs = {str(a.get("slug") or "").strip() for a in agents if isinstance(a, dict) and a.get("slug")}
+    bots = {str(a.get("botId") or "").strip() for a in agents if isinstance(a, dict) and a.get("botId")}
+    if not (aids or slugs or bots):
+        return list(escalations)
+    out = []
+    for e in escalations:
+        if not isinstance(e, dict):
+            continue
+        eid = str(e.get("accountId") or e.get("id") or "").strip()
+        eslug = str(e.get("slug") or "").strip()
+        ebot = str(e.get("botId") or "").strip()
+        if (eid and eid in aids) or (eslug and eslug in slugs) or (ebot and ebot in bots):
+            out.append(e)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Track Muse bidding & refinement completion across fleet sandboxes")
     ap.add_argument("--round", dest="round_no", type=int, default=4)
@@ -78,7 +99,7 @@ def main():
                 live_map[aid] = m.get("status") or ("offline" if m.get("dormant") else "online")
 
     esc_res = wt.get_escalations()
-    escalations = esc_res.get("escalations") or []
+    escalations = filter_fleet_escalations(esc_res.get("escalations") or [], agents)
 
     def _probe(a):
         slug = a["slug"]
